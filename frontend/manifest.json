@@ -1,0 +1,18 @@
+{
+  "name": "Antigravity Studio",
+  "short_name": "AG Studio",
+  "description": "Personal web workspace for Gemma 4 and Google Antigravity SDK across Windows, Mac, and Pixel.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#111214",
+  "theme_color": "#111214",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,626 @@
+"""FastAPI server & WebSocket hub for Antigravity Studio."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import os
+import platform
+import socket
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import storage
+from .agent_service import SDK_AVAILABLE, SDK_IMPORT_ERROR, AgentSessionManager
+from .config import (
+    UPLOADS_DIR,
+    AppSettings,
+    ModelProfile,
+    ensure_app_dirs,
+    get_active_profile,
+    load_settings,
+    save_settings,
+)
+from .workspace_fs import (
+    get_git_overview,
+    list_workspace_tree,
+    read_workspace_file,
+    write_workspace_file,
+)
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+
+agent_manager = AgentSessionManager()
+session_sockets: dict[str, set[WebSocket]] = {}
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    ensure_app_dirs()
+    await storage.init_db()
+    # Ensure at least one default project exists on first launch
+    projects = await storage.list_projects()
+    if not projects:
+        default_ws = Path.cwd()
+        proj = await storage.create_or_open_project(str(default_ws), default_ws.name)
+        await storage.create_session(proj["id"], "Welcome Session")
+    yield
+    await agent_manager.close_all()
+
+
+app = FastAPI(title="Antigravity Studio", version="1.0.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _compute_token(settings: AppSettings) -> str:
+    if not settings.access_pin:
+        return ""
+    return hmac.new(
+        settings.auth_secret.encode("utf-8"),
+        settings.access_pin.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def verify_auth(x_studio_token: Optional[str] = Header(default=None)) -> AppSettings:
+    settings = load_settings()
+    if not settings.access_pin:
+        return settings
+    expected = _compute_token(settings)
+    if not x_studio_token or not hmac.compare_digest(x_studio_token, expected):
+        raise HTTPException(status_code=401, detail="PIN required")
+    return settings
+
+
+async def broadcast_session_event(session_id: str, event: dict[str, Any]) -> None:
+    sockets = list(session_sockets.get(session_id, set()))
+    stale: list[WebSocket] = []
+    for ws in sockets:
+        try:
+            await ws.send_json(event)
+        except Exception:
+            stale.append(ws)
+    for ws in stale:
+        session_sockets.get(session_id, set()).discard(ws)
+
+
+# ---------- Auth & Health ----------
+
+
+class PinLoginRequest(BaseModel):
+    pin: str
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    settings = load_settings()
+    profile = get_active_profile(settings)
+    return {
+        "status": "ok",
+        "sdk_available": SDK_AVAILABLE,
+        "sdk_import_error": SDK_IMPORT_ERROR,
+        "demo_mode": settings.demo_mode or not SDK_AVAILABLE,
+        "pin_required": bool(settings.access_pin),
+        "active_profile": profile.model_dump(),
+        "platform": platform.system(),
+        "machine": platform.machine(),
+    }
+
+
+@app.post("/api/auth/login")
+async def auth_login(req: PinLoginRequest) -> dict[str, Any]:
+    settings = load_settings()
+    if not settings.access_pin:
+        return {"token": "", "pin_required": False}
+    if not hmac.compare_digest(req.pin.strip(), settings.access_pin.strip()):
+        raise HTTPException(status_code=401, detail="Incorrect PIN")
+    return {"token": _compute_token(settings), "pin_required": True}
+
+
+@app.get("/api/network-info")
+async def network_info(
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    port = int(os.environ.get("ANTIGRAVITY_STUDIO_PORT", "8765"))
+    ips: list[str] = []
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        primary_ip = sock.getsockname()[0]
+        sock.close()
+        if primary_ip and not primary_ip.startswith("127."):
+            ips.append(primary_ip)
+    except Exception:
+        pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in ips and not ip.startswith("127."):
+                ips.append(ip)
+    except Exception:
+        pass
+
+    urls = [f"http://{ip}:{port}" for ip in ips]
+    return {
+        "hostname": socket.gethostname(),
+        "platform": platform.system(),
+        "arch": platform.machine(),
+        "port": port,
+        "lan_ips": ips,
+        "lan_urls": urls,
+        "local_url": f"http://localhost:{port}",
+    }
+
+
+# ---------- Settings & Model Discovery ----------
+
+
+class SettingsUpdateRequest(BaseModel):
+    active_profile_id: Optional[str] = None
+    profiles: Optional[list[ModelProfile]] = None
+    auto_approve_commands: Optional[bool] = None
+    lightweight_preset: Optional[bool] = None
+    system_instructions: Optional[str] = None
+    access_pin: Optional[str] = None
+    demo_mode: Optional[bool] = None
+
+
+@app.get("/api/settings")
+async def get_settings(settings: AppSettings = Depends(verify_auth)) -> dict[str, Any]:
+    data = settings.model_dump(exclude={"auth_secret"})
+    data["has_pin"] = bool(settings.access_pin)
+    data["access_pin"] = ""  # Never echo back stored PIN
+    data["sdk_available"] = SDK_AVAILABLE
+    return data
+
+
+@app.put("/api/settings")
+async def update_settings(
+    req: SettingsUpdateRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    if req.active_profile_id is not None:
+        settings.active_profile_id = req.active_profile_id
+    if req.profiles is not None:
+        settings.profiles = req.profiles
+    if req.auto_approve_commands is not None:
+        settings.auto_approve_commands = req.auto_approve_commands
+    if req.lightweight_preset is not None:
+        settings.lightweight_preset = req.lightweight_preset
+    if req.system_instructions is not None:
+        settings.system_instructions = req.system_instructions
+    if req.access_pin is not None:
+        settings.access_pin = req.access_pin.strip()
+    if req.demo_mode is not None:
+        settings.demo_mode = req.demo_mode
+
+    save_settings(settings)
+    data = settings.model_dump(exclude={"auth_secret"})
+    data["has_pin"] = bool(settings.access_pin)
+    data["access_pin"] = ""
+    data["sdk_available"] = SDK_AVAILABLE
+    data["new_token"] = _compute_token(settings)
+    return data
+
+
+@app.get("/api/models/discover")
+async def discover_models(
+    base_url: str = Query(..., description="OpenAI-compatible base URL, e.g. http://localhost:11434/v1"),
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    clean = base_url.rstrip("/")
+    url = f"{clean}/models"
+    try:
+        async with httpx.AsyncClient(timeout=4.0) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            payload = resp.json()
+            models = [
+                item.get("id")
+                for item in payload.get("data", [])
+                if isinstance(item, dict) and item.get("id")
+            ]
+            return {"reachable": True, "endpoint": url, "models": models}
+    except Exception as exc:
+        return {
+            "reachable": False,
+            "endpoint": url,
+            "models": [],
+            "error": str(exc),
+        }
+
+
+# ---------- Projects & Sessions ----------
+
+
+class CreateProjectRequest(BaseModel):
+    path: str
+    name: Optional[str] = None
+    create_if_missing: bool = False
+
+
+class CreateSessionRequest(BaseModel):
+    title: str = "New Session"
+
+
+class RenameSessionRequest(BaseModel):
+    title: str
+
+
+@app.get("/api/projects")
+async def api_list_projects(_settings: AppSettings = Depends(verify_auth)) -> list[dict[str, Any]]:
+    projects = await storage.list_projects()
+    for proj in projects:
+        proj["exists"] = Path(proj["path"]).exists()
+    return projects
+
+
+@app.post("/api/projects")
+async def api_create_project(
+    req: CreateProjectRequest,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    target = Path(req.path).expanduser().resolve()
+    if not target.exists():
+        if req.create_if_missing:
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Directory does not exist: {target}. Check 'Create folder if missing' to create it.",
+            )
+    if not target.is_dir():
+        raise HTTPException(status_code=400, detail=f"Not a directory: {target}")
+
+    proj = await storage.create_or_open_project(str(target), req.name)
+    sessions = await storage.list_sessions(proj["id"])
+    if not sessions:
+        await storage.create_session(proj["id"], "Main Session")
+    proj["exists"] = True
+    return proj
+
+
+@app.delete("/api/projects/{project_id}")
+async def api_delete_project(
+    project_id: str,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, str]:
+    sessions = await storage.list_sessions(project_id)
+    for sess in sessions:
+        await agent_manager.close_session(sess["id"])
+    await storage.delete_project(project_id)
+    return {"status": "deleted"}
+
+
+@app.get("/api/projects/{project_id}/sessions")
+async def api_list_sessions(
+    project_id: str,
+    _settings: AppSettings = Depends(verify_auth),
+) -> list[dict[str, Any]]:
+    return await storage.list_sessions(project_id)
+
+
+@app.post("/api/projects/{project_id}/sessions")
+async def api_create_session(
+    project_id: str,
+    req: CreateSessionRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return await storage.create_session(
+        project_id=project_id,
+        title=req.title.strip() or "New Session",
+        model_profile_id=settings.active_profile_id,
+    )
+
+
+@app.patch("/api/sessions/{session_id}")
+async def api_rename_session(
+    session_id: str,
+    req: RenameSessionRequest,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, str]:
+    await storage.update_session(session_id, title=req.title.strip() or "Untitled")
+    return {"status": "updated"}
+
+
+@app.delete("/api/sessions/{session_id}")
+async def api_delete_session(
+    session_id: str,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, str]:
+    await agent_manager.close_session(session_id)
+    await storage.delete_session(session_id)
+    return {"status": "deleted"}
+
+
+@app.get("/api/sessions/{session_id}/messages")
+async def api_list_messages(
+    session_id: str,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    session = await storage.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    messages = await storage.list_messages(session_id)
+    pending = agent_manager.list_pending_approvals(session_id)
+    return {"session": session, "messages": messages, "pending_approvals": pending}
+
+
+# ---------- Workspace Files & Git ----------
+
+
+class SaveFileRequest(BaseModel):
+    path: str
+    content: str
+
+
+@app.get("/api/projects/{project_id}/tree")
+async def api_project_tree(
+    project_id: str,
+    dir: str = Query(default=""),
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        tree = list_workspace_tree(proj["path"], dir)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {"root": proj["path"], "entries": tree}
+
+
+@app.get("/api/projects/{project_id}/file")
+async def api_read_file(
+    project_id: str,
+    path: str = Query(...),
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        return read_workspace_file(proj["path"], path)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.put("/api/projects/{project_id}/file")
+async def api_write_file(
+    project_id: str,
+    req: SaveFileRequest,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        return write_workspace_file(proj["path"], req.path, req.content)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@app.get("/api/projects/{project_id}/git")
+async def api_project_git(
+    project_id: str,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return get_git_overview(proj["path"])
+
+
+# ---------- Multimodal Uploads ----------
+
+
+@app.post("/api/upload")
+async def api_upload_file(
+    file: UploadFile = File(...),
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    ensure_app_dirs()
+    safe_name = Path(file.filename or "attachment").name
+    unique_name = f"{uuid.uuid4().hex[:10]}_{safe_name}"
+    dest = UPLOADS_DIR / unique_name
+    content = await file.read()
+    dest.write_bytes(content)
+    return {
+        "id": unique_name,
+        "name": safe_name,
+        "mime_type": file.content_type or "application/octet-stream",
+        "size": len(content),
+        "path": str(dest),
+    }
+
+
+# ---------- Real-Time WebSocket Session ----------
+
+
+@app.websocket("/ws/sessions/{session_id}")
+async def ws_session(
+    websocket: WebSocket,
+    session_id: str,
+    token: Optional[str] = Query(default=None),
+) -> None:
+    settings = load_settings()
+    if settings.access_pin:
+        expected = _compute_token(settings)
+        if not token or not hmac.compare_digest(token, expected):
+            await websocket.close(code=4401)
+            return
+
+    session = await storage.get_session(session_id)
+    if not session:
+        await websocket.close(code=4404)
+        return
+    project = await storage.get_project(session["project_id"])
+    if not project:
+        await websocket.close(code=4404)
+        return
+
+    await websocket.accept()
+    session_sockets.setdefault(session_id, set()).add(websocket)
+
+    try:
+        while True:
+            data = await websocket.receive_json()
+            msg_type = data.get("type")
+
+            if msg_type == "approval_decision":
+                approval_id = str(data.get("approval_id", ""))
+                approved = bool(data.get("approved", False))
+                agent_manager.resolve_approval(approval_id, approved)
+                continue
+
+            if msg_type == "cancel":
+                cancelled = await agent_manager.cancel_turn(session_id)
+                await broadcast_session_event(
+                    session_id, {"type": "turn_cancelled", "cancelled": cancelled}
+                )
+                continue
+
+            if msg_type == "chat":
+                prompt = str(data.get("prompt", "")).strip()
+                attachments = data.get("attachments") or []
+                if not prompt:
+                    continue
+
+                # Auto-title new sessions from the first user prompt
+                existing_msgs = await storage.list_messages(session_id)
+                if not existing_msgs and session["title"] in (
+                    "New Session",
+                    "Main Session",
+                    "Welcome Session",
+                ):
+                    new_title = prompt[:44] + ("…" if len(prompt) > 44 else "")
+                    await storage.update_session(session_id, title=new_title)
+                    session["title"] = new_title
+                    await broadcast_session_event(
+                        session_id, {"type": "session_renamed", "title": new_title}
+                    )
+
+                user_msg = await storage.add_message(
+                    session_id=session_id,
+                    role="user",
+                    content=prompt,
+                    attachments=attachments,
+                )
+                await broadcast_session_event(
+                    session_id, {"type": "user_message", "message": user_msg}
+                )
+                await broadcast_session_event(session_id, {"type": "turn_start"})
+
+                # Run agent turn in background task so WS stays responsive to
+                # approval_decision and cancel frames!
+                async def _run_turn_bg(
+                    p: str = prompt,
+                    atts: list[dict[str, Any]] = attachments,
+                ) -> None:
+                    current_settings = load_settings()
+                    try:
+                        result = await agent_manager.run_turn(
+                            session_id=session_id,
+                            workspace_path=project["path"],
+                            prompt=p,
+                            attachments=atts,
+                            settings=current_settings,
+                            emit=lambda ev: broadcast_session_event(session_id, ev),
+                        )
+                        assistant_msg = await storage.add_message(
+                            session_id=session_id,
+                            role="assistant",
+                            content=result.get("content", ""),
+                            thoughts=result.get("thoughts", ""),
+                            tool_calls=result.get("tool_calls", []),
+                            usage=result.get("usage", {}),
+                        )
+                        usage = result.get("usage") or {}
+                        await storage.update_session(
+                            session_id,
+                            add_input_tokens=int(usage.get("input_tokens", 0)),
+                            add_output_tokens=int(usage.get("output_tokens", 0)),
+                        )
+                        updated_session = await storage.get_session(session_id)
+                        await broadcast_session_event(
+                            session_id,
+                            {
+                                "type": "turn_complete",
+                                "message": assistant_msg,
+                                "session": updated_session,
+                            },
+                        )
+                    except asyncio.CancelledError:
+                        await broadcast_session_event(
+                            session_id,
+                            {"type": "turn_cancelled", "cancelled": True},
+                        )
+                    except Exception as exc:
+                        err_msg = f"Agent error: {exc}"
+                        await broadcast_session_event(
+                            session_id,
+                            {"type": "turn_error", "error": err_msg},
+                        )
+
+                asyncio.create_task(_run_turn_bg())
+
+    except WebSocketDisconnect:
+        pass
+    finally:
+        session_sockets.get(session_id, set()).discard(websocket)
+
+
+# ---------- Static PWA Frontend ----------
+
+if FRONTEND_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+@app.get("/manifest.json")
+async def manifest() -> FileResponse:
+    return FileResponse(FRONTEND_DIR / "manifest.json", media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+async def service_worker() -> FileResponse:
+    return FileResponse(FRONTEND_DIR / "sw.js", media_type="application/javascript")
+
+
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(FRONTEND_DIR / "index.html")

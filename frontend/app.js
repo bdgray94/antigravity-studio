@@ -1,0 +1,1124 @@
+/* Antigravity Studio — Client Application */
+
+const state = {
+  token: localStorage.getItem("ag_studio_token") || "",
+  theme: localStorage.getItem("ag_studio_theme") || "dark",
+  health: null,
+  settings: null,
+  projects: [],
+  sessions: [],
+  activeProjectId: null,
+  activeSessionId: null,
+  messages: [],
+  pendingApprovals: [],
+  pendingAttachments: [],
+  ws: null,
+  isStreaming: false,
+  streamDraft: null,
+  openFilePath: null,
+  openFileOriginal: "",
+};
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+/* ---------- Utilities ---------- */
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function showToast(message) {
+  const el = $("#toast");
+  el.textContent = message;
+  el.classList.remove("hidden");
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => el.classList.add("hidden"), 2600);
+}
+
+async function apiFetch(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (state.token) {
+    headers["X-Studio-Token"] = state.token;
+  }
+  if (options.body && !(options.body instanceof FormData) && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+  const res = await fetch(path, { ...options, headers });
+  if (res.status === 401) {
+    $("#pin-overlay").classList.remove("hidden");
+    throw new Error("PIN authentication required");
+  }
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data.detail) detail = data.detail;
+    } catch {}
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+function renderMarkdown(raw) {
+  const text = String(raw || "");
+  const codeBlocks = [];
+  const withPlaceholders = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_m, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push({ lang: lang || "text", code });
+    return `@@CODEBLOCK_${idx}@@`;
+  });
+
+  const lines = withPlaceholders.split("\n");
+  const html = [];
+  let inList = false;
+
+  for (const line of lines) {
+    const cbMatch = line.trim().match(/^@@CODEBLOCK_(\d+)@@$/);
+    if (cbMatch) {
+      if (inList) { html.push("</ul>"); inList = false; }
+      const blk = codeBlocks[Number(cbMatch[1])];
+      html.push(
+        `<div class="code-block">` +
+          `<div class="code-block-header"><span>${escapeHtml(blk.lang)}</span>` +
+          `<button type="button" class="code-copy-btn" data-copy-idx="${cbMatch[1]}">Copy</button></div>` +
+          `<pre><code>${escapeHtml(blk.code)}</code></pre>` +
+        `</div>`
+      );
+      continue;
+    }
+
+    if (/^###\s+/.test(line)) {
+      if (inList) { html.push("</ul>"); inList = false; }
+      html.push(`<h3>${formatInline(line.replace(/^###\s+/, ""))}</h3>`);
+    } else if (/^##\s+/.test(line)) {
+      if (inList) { html.push("</ul>"); inList = false; }
+      html.push(`<h2>${formatInline(line.replace(/^##\s+/, ""))}</h2>`);
+    } else if (/^#\s+/.test(line)) {
+      if (inList) { html.push("</ul>"); inList = false; }
+      html.push(`<h1>${formatInline(line.replace(/^#\s+/, ""))}</h1>`);
+    } else if (/^>\s?/.test(line)) {
+      if (inList) { html.push("</ul>"); inList = false; }
+      html.push(`<blockquote>${formatInline(line.replace(/^>\s?/, ""))}</blockquote>`);
+    } else if (/^[-*]\s+/.test(line)) {
+      if (!inList) { html.push("<ul>"); inList = true; }
+      html.push(`<li>${formatInline(line.replace(/^[-*]\s+/, ""))}</li>`);
+    } else if (line.trim() === "") {
+      if (inList) { html.push("</ul>"); inList = false; }
+    } else {
+      if (inList) { html.push("</ul>"); inList = false; }
+      html.push(`<p>${formatInline(line)}</p>`);
+    }
+  }
+  if (inList) html.push("</ul>");
+
+  const container = document.createElement("div");
+  container.className = "md-body";
+  container.innerHTML = html.join("");
+  container.querySelectorAll(".code-copy-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const blk = codeBlocks[Number(btn.dataset.copyIdx)];
+      navigator.clipboard.writeText(blk.code).then(() => {
+        btn.textContent = "Copied";
+        setTimeout(() => (btn.textContent = "Copy"), 1500);
+      });
+    });
+  });
+  return container;
+}
+
+function formatInline(str) {
+  let out = escapeHtml(str);
+  out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+  out = out.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g,
+    '<a href="$2" target="_blank" rel="noopener">$1</a>'
+  );
+  return out;
+}
+
+/* ---------- Theme & Mobile Navigation ---------- */
+
+function applyTheme(theme) {
+  state.theme = theme;
+  document.documentElement.setAttribute("data-theme", theme);
+  localStorage.setItem("ag_studio_theme", theme);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", theme === "dark" ? "#111214" : "#f8f7f4");
+}
+
+function setMobileView(view) {
+  if (view === "settings") {
+    openSettingsModal();
+    return;
+  }
+  $$(".mobile-nav-btn").forEach((b) =>
+    b.classList.toggle("active", b.dataset.mobileView === view)
+  );
+  $("#chat-pane").classList.toggle("active-mobile", view === "chat");
+  $("#inspector-pane").classList.toggle("active-mobile", view === "files");
+  $("#sidebar-pane").classList.toggle("active-mobile", view === "projects");
+}
+
+/* ---------- Bootstrap & Auth ---------- */
+
+async function bootstrap() {
+  applyTheme(state.theme);
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+
+  try {
+    state.health = await fetch("/api/health").then((r) => r.json());
+  } catch (err) {
+    showToast("Cannot reach Antigravity Studio backend.");
+    return;
+  }
+
+  updateHeaderBadges();
+
+  if (state.health.pin_required && !state.token) {
+    $("#pin-overlay").classList.remove("hidden");
+    $("#pin-input").focus();
+    return;
+  }
+
+  try {
+    await loadAllData();
+  } catch (err) {
+    if (String(err.message).includes("PIN")) {
+      $("#pin-overlay").classList.remove("hidden");
+    } else {
+      showToast(err.message);
+    }
+  }
+}
+
+function updateHeaderBadges() {
+  if (!state.health) return;
+  const prof = state.health.active_profile || {};
+  const label = prof.provider === "litert"
+    ? `LiteRT · ${prof.litert_backend || "gpu"}`
+    : prof.model || prof.name || "gemma4:12b";
+  $("#active-model-label").textContent = label;
+  $("#host-badge").textContent = `${state.health.platform} · ${state.health.machine}`;
+
+  const isDemo = Boolean(state.health.demo_mode);
+  $("#demo-badge").classList.toggle("hidden", !isDemo);
+  $("#status-dot").classList.toggle("demo", isDemo);
+}
+
+async function loadAllData() {
+  const [settings, projects] = await Promise.all([
+    apiFetch("/api/settings"),
+    apiFetch("/api/projects"),
+  ]);
+  state.settings = settings;
+  state.projects = projects;
+  renderProjects();
+
+  if (projects.length > 0) {
+    const savedProj = localStorage.getItem("ag_active_project");
+    const target = projects.find((p) => p.id === savedProj) || projects[0];
+    await selectProject(target.id);
+  }
+}
+
+/* ---------- Projects & Sessions ---------- */
+
+function renderProjects() {
+  const list = $("#project-list");
+  list.innerHTML = "";
+  for (const proj of state.projects) {
+    const btn = document.createElement("div");
+    btn.className = `nav-item${proj.id === state.activeProjectId ? " active" : ""}`;
+    btn.innerHTML = `
+      <span class="nav-item-text" title="${escapeHtml(proj.path)}">${escapeHtml(proj.name)}</span>
+      <button class="nav-item-del" title="Remove project from list" aria-label="Remove">✕</button>
+    `;
+    btn.addEventListener("click", (e) => {
+      if (e.target.closest(".nav-item-del")) return;
+      selectProject(proj.id);
+      if (window.innerWidth <= 960) setMobileView("chat");
+    });
+    btn.querySelector(".nav-item-del").addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (!confirm(`Remove "${proj.name}" from Antigravity Studio? (Your local files will not be deleted.)`)) return;
+      await apiFetch(`/api/projects/${proj.id}`, { method: "DELETE" });
+      state.projects = state.projects.filter((p) => p.id !== proj.id);
+      renderProjects();
+      if (state.activeProjectId === proj.id && state.projects.length > 0) {
+        await selectProject(state.projects[0].id);
+      }
+    });
+    list.appendChild(btn);
+  }
+}
+
+async function selectProject(projectId) {
+  state.activeProjectId = projectId;
+  localStorage.setItem("ag_active_project", projectId);
+  const proj = state.projects.find((p) => p.id === projectId);
+  $("#active-project-name").textContent = proj ? proj.name : "Workspace";
+  renderProjects();
+
+  state.sessions = await apiFetch(`/api/projects/${projectId}/sessions`);
+  if (state.sessions.length === 0) {
+    const created = await apiFetch(`/api/projects/${projectId}/sessions`, {
+      method: "POST",
+      body: JSON.stringify({ title: "Main Session" }),
+    });
+    state.sessions = [created];
+  }
+  renderSessions();
+  await selectSession(state.sessions[0].id);
+  await Promise.all([refreshFileTree(), refreshGitView()]);
+}
+
+function renderSessions() {
+  const list = $("#session-list");
+  list.innerHTML = "";
+  for (const sess of state.sessions) {
+    const btn = document.createElement("div");
+    btn.className = `nav-item${sess.id === state.activeSessionId ? " active" : ""}`;
+    btn.innerHTML = `
+      <span class="nav-item-text">${escapeHtml(sess.title)}</span>
+      <button class="nav-item-del" title="Delete session" aria-label="Delete">✕</button>
+    `;
+    btn.addEventListener("click", (e) => {
+      if (e.target.closest(".nav-item-del")) return;
+      selectSession(sess.id);
+      if (window.innerWidth <= 960) setMobileView("chat");
+    });
+    btn.querySelector(".nav-item-del").addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await apiFetch(`/api/sessions/${sess.id}`, { method: "DELETE" });
+      state.sessions = state.sessions.filter((s) => s.id !== sess.id);
+      if (state.sessions.length === 0 && state.activeProjectId) {
+        const created = await apiFetch(`/api/projects/${state.activeProjectId}/sessions`, {
+          method: "POST",
+          body: JSON.stringify({ title: "New Session" }),
+        });
+        state.sessions = [created];
+      }
+      renderSessions();
+      if (state.activeSessionId === sess.id) {
+        await selectSession(state.sessions[0].id);
+      }
+    });
+    list.appendChild(btn);
+  }
+}
+
+async function selectSession(sessionId) {
+  state.activeSessionId = sessionId;
+  state.streamDraft = null;
+  state.isStreaming = false;
+  updateStreamingButtons();
+  renderSessions();
+
+  const data = await apiFetch(`/api/sessions/${sessionId}/messages`);
+  $("#active-session-title").textContent = data.session.title;
+  updateTokenCounter(data.session);
+  state.messages = data.messages || [];
+  state.pendingApprovals = data.pending_approvals || [];
+  renderMessages();
+  renderApprovals();
+  connectWebSocket(sessionId);
+}
+
+function updateTokenCounter(session) {
+  const total = (session.total_input_tokens || 0) + (session.total_output_tokens || 0);
+  $("#token-counter").textContent = `${total.toLocaleString()} tok`;
+}
+
+/* ---------- WebSocket Streaming ---------- */
+
+function connectWebSocket(sessionId) {
+  if (state.ws) {
+    state.ws.onclose = null;
+    state.ws.close();
+  }
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const qs = state.token ? `?token=${encodeURIComponent(state.token)}` : "";
+  const ws = new WebSocket(`${proto}://${location.host}/ws/sessions/${sessionId}${qs}`);
+  state.ws = ws;
+
+  ws.onmessage = (event) => {
+    const msg = JSON.parse(event.data);
+    handleWsEvent(msg);
+  };
+
+  ws.onclose = () => {
+    if (state.activeSessionId === sessionId) {
+      setTimeout(() => {
+        if (state.activeSessionId === sessionId) connectWebSocket(sessionId);
+      }, 2000);
+    }
+  };
+}
+
+function handleWsEvent(ev) {
+  switch (ev.type) {
+    case "session_renamed": {
+      $("#active-session-title").textContent = ev.title;
+      const s = state.sessions.find((x) => x.id === state.activeSessionId);
+      if (s) s.title = ev.title;
+      renderSessions();
+      break;
+    }
+    case "user_message": {
+      if (!state.messages.some((m) => m.id === ev.message.id)) {
+        state.messages.push(ev.message);
+        renderMessages();
+      }
+      break;
+    }
+    case "turn_start": {
+      state.isStreaming = true;
+      state.streamDraft = {
+        role: "assistant",
+        content: "",
+        thoughts: "",
+        tool_calls: [],
+        streaming: true,
+      };
+      updateStreamingButtons();
+      renderMessages();
+      break;
+    }
+    case "thought_delta": {
+      if (!state.streamDraft) return;
+      state.streamDraft.thoughts += ev.delta || "";
+      renderMessages();
+      break;
+    }
+    case "tool_call": {
+      if (!state.streamDraft) return;
+      state.streamDraft.tool_calls.push(ev.tool_call);
+      renderMessages();
+      refreshFileTree();
+      refreshGitView();
+      break;
+    }
+    case "text_delta": {
+      if (!state.streamDraft) return;
+      state.streamDraft.content += ev.delta || "";
+      renderMessages();
+      break;
+    }
+    case "approval_request": {
+      state.pendingApprovals.push(ev);
+      renderApprovals();
+      break;
+    }
+    case "approval_resolved": {
+      state.pendingApprovals = state.pendingApprovals.filter(
+        (a) => a.approval_id !== ev.approval_id
+      );
+      renderApprovals();
+      break;
+    }
+    case "turn_complete": {
+      state.isStreaming = false;
+      state.streamDraft = null;
+      if (ev.message && !state.messages.some((m) => m.id === ev.message.id)) {
+        state.messages.push(ev.message);
+      }
+      if (ev.session) updateTokenCounter(ev.session);
+      updateStreamingButtons();
+      renderMessages();
+      refreshFileTree();
+      refreshGitView();
+      break;
+    }
+    case "turn_cancelled": {
+      state.isStreaming = false;
+      if (state.streamDraft && state.streamDraft.content) {
+        state.messages.push({ ...state.streamDraft, streaming: false });
+      }
+      state.streamDraft = null;
+      updateStreamingButtons();
+      renderMessages();
+      showToast("Generation stopped");
+      break;
+    }
+    case "turn_error": {
+      state.isStreaming = false;
+      state.streamDraft = null;
+      state.messages.push({
+        id: `err-${Date.now()}`,
+        role: "assistant",
+        content: `**Error:** ${ev.error}`,
+        thoughts: "",
+        tool_calls: [],
+      });
+      updateStreamingButtons();
+      renderMessages();
+      break;
+    }
+  }
+}
+
+function updateStreamingButtons() {
+  $("#btn-stop").classList.toggle("hidden", !state.isStreaming);
+  $("#btn-send").disabled = state.isStreaming;
+}
+
+/* ---------- Rendering Messages & Approvals ---------- */
+
+function renderApprovals() {
+  const box = $("#approvals-container");
+  if (!state.pendingApprovals.length) {
+    box.classList.add("hidden");
+    box.innerHTML = "";
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = "";
+
+  for (const req of state.pendingApprovals) {
+    const card = document.createElement("div");
+    card.className = "approval-card";
+    const cmdText = req.args?.command || req.args?.CommandLine || JSON.stringify(req.args, null, 2);
+    card.innerHTML = `
+      <div class="approval-title">
+        <span>Permission Required · <code>${escapeHtml(req.tool_name)}</code></span>
+      </div>
+      <div class="approval-cmd">${escapeHtml(cmdText)}</div>
+      <div class="approval-actions">
+        <button class="btn btn-danger btn-sm" data-act="deny">Deny</button>
+        <button class="btn btn-success btn-sm" data-act="approve">Approve</button>
+      </div>
+    `;
+    card.querySelector('[data-act="deny"]').addEventListener("click", () =>
+      sendApproval(req.approval_id, false)
+    );
+    card.querySelector('[data-act="approve"]').addEventListener("click", () =>
+      sendApproval(req.approval_id, true)
+    );
+    box.appendChild(card);
+  }
+}
+
+function sendApproval(approvalId, approved) {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  state.ws.send(
+    JSON.stringify({
+      type: "approval_decision",
+      approval_id: approvalId,
+      approved,
+    })
+  );
+}
+
+function renderMessages() {
+  const list = $("#messages-list");
+  list.innerHTML = "";
+
+  const all = [...state.messages];
+  if (state.streamDraft) all.push(state.streamDraft);
+
+  if (all.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.innerHTML = `
+      <h2>Ready in your local workspace</h2>
+      <p>Work on projects with Gemma 4 12B via Google Antigravity SDK — with live file access, safe command approval, and sync across Windows, Mac, and Pixel.</p>
+      <div class="starter-grid">
+        <button class="starter-btn" data-prompt="Explore this project structure and summarize the architecture and key files.">
+          <strong>Explore Codebase</strong>
+          <span>Map out folders, entrypoints, and dependencies</span>
+        </button>
+        <button class="starter-btn" data-prompt="Review the current Git changes and suggest any bug fixes or improvements.">
+          <strong>Review Changes</strong>
+          <span>Inspect uncommitted diffs and spot issues</span>
+        </button>
+        <button class="starter-btn" data-prompt="Write unit tests for the core logic in this project and run them.">
+          <strong>Write &amp; Run Tests</strong>
+          <span>Generate tests with interactive command approval</span>
+        </button>
+        <button class="starter-btn" data-prompt="Help me plan a new feature step by step before writing any code.">
+          <strong>Plan a Feature</strong>
+          <span>Design architecture and implementation steps</span>
+        </button>
+      </div>
+    `;
+    empty.querySelectorAll(".starter-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        $("#prompt-input").value = btn.dataset.prompt;
+        sendPrompt();
+      });
+    });
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const msg of all) {
+    const row = document.createElement("div");
+    row.className = `message-row ${msg.role}`;
+
+    const bubble = document.createElement("div");
+    bubble.className = "message-bubble";
+
+    if (msg.role === "user") {
+      bubble.textContent = msg.content;
+      if (msg.attachments && msg.attachments.length) {
+        const attRow = document.createElement("div");
+        attRow.className = "message-attachments";
+        for (const att of msg.attachments) {
+          const pill = document.createElement("span");
+          pill.className = "attach-pill";
+          pill.textContent = `📎 ${att.name}`;
+          attRow.appendChild(pill);
+        }
+        bubble.appendChild(attRow);
+      }
+    } else {
+      if (msg.thoughts) {
+        const details = document.createElement("details");
+        details.className = "thought-box";
+        if (msg.streaming) details.open = true;
+        details.innerHTML = `<summary>${msg.streaming ? "Thinking…" : "Thought process"}</summary><div class="thought-content">${escapeHtml(msg.thoughts)}</div>`;
+        bubble.appendChild(details);
+      }
+
+      if (msg.tool_calls && msg.tool_calls.length) {
+        const toolsRow = document.createElement("div");
+        toolsRow.className = "tool-calls-row";
+        for (const tc of msg.tool_calls) {
+          const chip = document.createElement("span");
+          chip.className = "tool-chip";
+          const argPreview = tc.args?.path || tc.args?.command || "";
+          chip.innerHTML = `<span class="tool-dot"></span><span>${escapeHtml(tc.name)}${argPreview ? `: ${escapeHtml(String(argPreview).slice(0, 36))}` : ""}</span>`;
+          toolsRow.appendChild(chip);
+        }
+        bubble.appendChild(toolsRow);
+      }
+
+      bubble.appendChild(renderMarkdown(msg.content || (msg.streaming ? "…" : "")));
+    }
+
+    row.appendChild(bubble);
+
+    if (msg.usage && msg.usage.total_tokens) {
+      const meta = document.createElement("span");
+      meta.className = "msg-meta";
+      meta.textContent = `${msg.usage.total_tokens.toLocaleString()} tokens`;
+      row.appendChild(meta);
+    }
+
+    list.appendChild(row);
+  }
+
+  const scroller = $("#messages-scroll");
+  scroller.scrollTop = scroller.scrollHeight;
+}
+
+/* ---------- Composer & Uploads ---------- */
+
+function renderComposerChips() {
+  const container = $("#composer-chips");
+  if (!state.pendingAttachments.length) {
+    container.classList.add("hidden");
+    container.innerHTML = "";
+    return;
+  }
+  container.classList.remove("hidden");
+  container.innerHTML = "";
+  state.pendingAttachments.forEach((att, idx) => {
+    const pill = document.createElement("span");
+    pill.className = "attach-pill";
+    pill.innerHTML = `<span>📎 ${escapeHtml(att.name)}</span><button type="button" aria-label="Remove">✕</button>`;
+    pill.querySelector("button").addEventListener("click", () => {
+      state.pendingAttachments.splice(idx, 1);
+      renderComposerChips();
+    });
+    container.appendChild(pill);
+  });
+}
+
+function sendPrompt() {
+  const input = $("#prompt-input");
+  const prompt = input.value.trim();
+  if (!prompt || state.isStreaming) return;
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    showToast("Reconnecting to session…");
+    return;
+  }
+
+  state.ws.send(
+    JSON.stringify({
+      type: "chat",
+      prompt,
+      attachments: state.pendingAttachments,
+    })
+  );
+  input.value = "";
+  input.style.height = "auto";
+  state.pendingAttachments = [];
+  renderComposerChips();
+}
+
+/* ---------- Workspace Files & Git Inspector ---------- */
+
+async function refreshFileTree() {
+  if (!state.activeProjectId) return;
+  try {
+    const data = await apiFetch(`/api/projects/${state.activeProjectId}/tree`);
+    const treeEl = $("#file-tree");
+    treeEl.innerHTML = "";
+    if (!data.entries.length) {
+      treeEl.innerHTML = `<p class="muted small-text" style="padding:10px">Empty workspace folder.</p>`;
+      return;
+    }
+    treeEl.appendChild(buildTreeDom(data.entries));
+  } catch (err) {
+    $("#file-tree").innerHTML = `<p class="error-text" style="padding:10px">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+function buildTreeDom(entries) {
+  const frag = document.createDocumentFragment();
+  for (const entry of entries) {
+    if (entry.type === "dir") {
+      const wrap = document.createElement("div");
+      const btn = document.createElement("button");
+      btn.className = "tree-row tree-dir";
+      btn.textContent = `▾ ${entry.name}/`;
+      const childrenWrap = document.createElement("div");
+      childrenWrap.className = "tree-children";
+      childrenWrap.appendChild(buildTreeDom(entry.children || []));
+      btn.addEventListener("click", () => {
+        const hidden = childrenWrap.classList.toggle("hidden");
+        btn.textContent = `${hidden ? "▸" : "▾"} ${entry.name}/`;
+      });
+      wrap.appendChild(btn);
+      wrap.appendChild(childrenWrap);
+      frag.appendChild(wrap);
+    } else {
+      const btn = document.createElement("button");
+      btn.className = "tree-row";
+      btn.textContent = `  ${entry.name}`;
+      btn.title = entry.path;
+      btn.addEventListener("click", () => openFileInViewer(entry.path));
+      frag.appendChild(btn);
+    }
+  }
+  return frag;
+}
+
+async function openFileInViewer(relPath) {
+  try {
+    const data = await apiFetch(
+      `/api/projects/${state.activeProjectId}/file?path=${encodeURIComponent(relPath)}`
+    );
+    state.openFilePath = data.path;
+    state.openFileOriginal = data.content;
+    $("#viewer-filename").textContent = data.path;
+    const editor = $("#file-editor");
+    editor.value = data.is_binary ? "[Binary file — cannot display inline]" : data.content;
+    editor.readOnly = data.is_binary;
+    $("#btn-save-file").classList.add("hidden");
+    $("#file-tree").classList.add("hidden");
+    $("#file-viewer").classList.remove("hidden");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function refreshGitView() {
+  if (!state.activeProjectId) return;
+  try {
+    const data = await apiFetch(`/api/projects/${state.activeProjectId}/git`);
+    const container = $("#git-content");
+    if (!data.is_git) {
+      container.innerHTML = `<p class="muted small-text">Not a Git repository.</p>`;
+      return;
+    }
+    const changesHtml = data.changes.length
+      ? data.changes
+          .map(
+            (c) =>
+              `<div class="git-change-item"><span class="git-code">${escapeHtml(c.code)}</span><span>${escapeHtml(c.path)}</span></div>`
+          )
+          .join("")
+      : `<p class="muted small-text">Working tree clean.</p>`;
+
+    container.innerHTML = `
+      <div><span class="section-label">Branch</span><div class="mono" style="margin-top:4px">${escapeHtml(data.branch)}</div></div>
+      <div><span class="section-label">Changed Files (${data.changes.length})</span><div style="margin-top:4px">${changesHtml}</div></div>
+      ${data.diff ? `<div><span class="section-label">Diff</span><div class="diff-view" style="margin-top:6px">${escapeHtml(data.diff)}</div></div>` : ""}
+    `;
+  } catch {}
+}
+
+/* ---------- Settings & Connect Modals ---------- */
+
+function openSettingsModal() {
+  if (!state.settings) return;
+  const sel = $("#profile-select");
+  sel.innerHTML = "";
+  for (const prof of state.settings.profiles) {
+    const opt = document.createElement("option");
+    opt.value = prof.id;
+    opt.textContent = prof.name;
+    sel.appendChild(opt);
+  }
+  sel.value = state.settings.active_profile_id;
+  populateProfileFields(sel.value);
+
+  $("#setting-lightweight").checked = Boolean(state.settings.lightweight_preset);
+  $("#setting-auto-approve").checked = Boolean(state.settings.auto_approve_commands);
+  $("#setting-demo-mode").checked = Boolean(state.settings.demo_mode);
+  $("#setting-system-instructions").value = state.settings.system_instructions || "";
+  $("#setting-pin").value = "";
+  $("#pin-status-hint").textContent = state.settings.has_pin
+    ? "A private PIN is currently active. Enter a new PIN to change it."
+    : "No PIN set (open on your local network).";
+  $("#discover-status").textContent = "";
+  $("#discovered-models").classList.add("hidden");
+
+  $("#settings-modal").classList.remove("hidden");
+}
+
+function populateProfileFields(profileId) {
+  const prof = state.settings.profiles.find((p) => p.id === profileId);
+  if (!prof) return;
+  $("#profile-provider").value = prof.provider;
+  $("#profile-base-url").value = prof.base_url || "";
+  $("#profile-model-name").value = prof.model || "";
+  $("#profile-litert-path").value = prof.model_path || "";
+  $("#profile-litert-backend").value = prof.litert_backend || "gpu";
+  toggleProviderFields(prof.provider);
+}
+
+function toggleProviderFields(provider) {
+  const isLiteRT = provider === "litert";
+  $("#field-base-url").classList.toggle("hidden", isLiteRT);
+  $("#field-model-name").classList.toggle("hidden", isLiteRT);
+  $("#field-litert-path").classList.toggle("hidden", !isLiteRT);
+  $("#field-litert-backend").classList.toggle("hidden", !isLiteRT);
+}
+
+function syncCurrentProfileEdits() {
+  const id = $("#profile-select").value;
+  const prof = state.settings.profiles.find((p) => p.id === id);
+  if (!prof) return;
+  prof.provider = $("#profile-provider").value;
+  prof.base_url = $("#profile-base-url").value.trim();
+  prof.model = $("#profile-model-name").value.trim();
+  prof.model_path = $("#profile-litert-path").value.trim();
+  prof.litert_backend = $("#profile-litert-backend").value;
+}
+
+async function openConnectModal() {
+  $("#connect-modal").classList.remove("hidden");
+  const container = $("#network-urls");
+  container.innerHTML = `<p class="muted small-text">Detecting local network addresses…</p>`;
+  try {
+    const info = await apiFetch("/api/network-info");
+    const urls = info.lan_urls.length ? info.lan_urls : [info.local_url];
+    container.innerHTML = "";
+    for (const url of urls) {
+      const card = document.createElement("div");
+      card.className = "url-card";
+      card.innerHTML = `<span>${escapeHtml(url)}</span><button class="btn btn-secondary btn-xs">Copy</button>`;
+      card.querySelector("button").addEventListener("click", () => {
+        navigator.clipboard.writeText(url).then(() => showToast("URL copied"));
+      });
+      container.appendChild(card);
+    }
+  } catch (err) {
+    container.innerHTML = `<p class="error-text">${escapeHtml(err.message)}</p>`;
+  }
+}
+
+/* ---------- Event Wiring ---------- */
+
+function bindEvents() {
+  // PIN login
+  $("#pin-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("#pin-error").classList.add("hidden");
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin: $("#pin-input").value }),
+      });
+      if (!res.ok) throw new Error("Incorrect PIN");
+      const data = await res.json();
+      state.token = data.token;
+      localStorage.setItem("ag_studio_token", state.token);
+      $("#pin-overlay").classList.add("hidden");
+      await loadAllData();
+    } catch (err) {
+      $("#pin-error").textContent = err.message;
+      $("#pin-error").classList.remove("hidden");
+    }
+  });
+
+  // Theme & Inspector toggles
+  $("#btn-toggle-theme").addEventListener("click", () =>
+    applyTheme(state.theme === "dark" ? "light" : "dark")
+  );
+  $("#btn-toggle-inspector").addEventListener("click", () =>
+    $("#app-shell").classList.toggle("inspector-collapsed")
+  );
+
+  // Mobile nav
+  $$(".mobile-nav-btn").forEach((btn) =>
+    btn.addEventListener("click", () => setMobileView(btn.dataset.mobileView))
+  );
+
+  // Inspector tabs
+  $$("[data-inspector-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.inspectorTab;
+      $$("[data-inspector-tab]").forEach((b) => {
+        const active = b.dataset.inspectorTab === tab;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      $("#inspector-files-view").classList.toggle("hidden", tab !== "files");
+      $("#inspector-git-view").classList.toggle("hidden", tab !== "git");
+      if (tab === "git") refreshGitView();
+    });
+  });
+
+  $("#btn-refresh-inspector").addEventListener("click", () => {
+    refreshFileTree();
+    refreshGitView();
+    showToast("Workspace refreshed");
+  });
+
+  // File viewer actions
+  $("#btn-back-to-tree").addEventListener("click", () => {
+    $("#file-viewer").classList.add("hidden");
+    $("#file-tree").classList.remove("hidden");
+  });
+
+  $("#file-editor").addEventListener("input", () => {
+    const dirty = $("#file-editor").value !== state.openFileOriginal;
+    $("#btn-save-file").classList.toggle("hidden", !dirty);
+  });
+
+  $("#btn-save-file").addEventListener("click", async () => {
+    if (!state.openFilePath || !state.activeProjectId) return;
+    try {
+      const content = $("#file-editor").value;
+      await apiFetch(`/api/projects/${state.activeProjectId}/file`, {
+        method: "PUT",
+        body: JSON.stringify({ path: state.openFilePath, content }),
+      });
+      state.openFileOriginal = content;
+      $("#btn-save-file").classList.add("hidden");
+      showToast(`Saved ${state.openFilePath}`);
+      refreshGitView();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("#btn-mention-file").addEventListener("click", () => {
+    if (!state.openFilePath) return;
+    const input = $("#prompt-input");
+    const prefix = input.value && !input.value.endsWith(" ") ? " " : "";
+    input.value += `${prefix}@${state.openFilePath} `;
+    input.focus();
+    if (window.innerWidth <= 960) setMobileView("chat");
+  });
+
+  // Composer
+  const promptInput = $("#prompt-input");
+  promptInput.addEventListener("input", () => {
+    promptInput.style.height = "auto";
+    promptInput.style.height = `${Math.min(promptInput.scrollHeight, 180)}px`;
+  });
+  promptInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendPrompt();
+    }
+  });
+  $("#composer-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    sendPrompt();
+  });
+  $("#btn-stop").addEventListener("click", () => {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ type: "cancel" }));
+    }
+  });
+
+  // Multimodal upload
+  $("#file-upload-input").addEventListener("change", async (e) => {
+    const files = Array.from(e.target.files || []);
+    for (const file of files) {
+      const fd = new FormData();
+      fd.append("file", file);
+      try {
+        const uploaded = await apiFetch("/api/upload", { method: "POST", body: fd });
+        state.pendingAttachments.push(uploaded);
+        renderComposerChips();
+      } catch (err) {
+        showToast(`Upload failed: ${err.message}`);
+      }
+    }
+    e.target.value = "";
+  });
+
+  // New Session
+  $("#btn-new-session").addEventListener("click", async () => {
+    if (!state.activeProjectId) return;
+    const created = await apiFetch(`/api/projects/${state.activeProjectId}/sessions`, {
+      method: "POST",
+      body: JSON.stringify({ title: "New Session" }),
+    });
+    state.sessions.unshift(created);
+    await selectSession(created.id);
+    if (window.innerWidth <= 960) setMobileView("chat");
+  });
+
+  // Add Project modal
+  $("#btn-add-project").addEventListener("click", () => {
+    $("#project-form-error").classList.add("hidden");
+    $("#project-path-input").value = "";
+    $("#project-name-input").value = "";
+    $("#project-modal").classList.remove("hidden");
+    $("#project-path-input").focus();
+  });
+
+  $("#project-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("#project-form-error").classList.add("hidden");
+    try {
+      const proj = await apiFetch("/api/projects", {
+        method: "POST",
+        body: JSON.stringify({
+          path: $("#project-path-input").value.trim(),
+          name: $("#project-name-input").value.trim() || null,
+          create_if_missing: $("#project-create-missing").checked,
+        }),
+      });
+      $("#project-modal").classList.add("hidden");
+      state.projects = await apiFetch("/api/projects");
+      await selectProject(proj.id);
+      showToast(`Opened ${proj.name}`);
+    } catch (err) {
+      $("#project-form-error").textContent = err.message;
+      $("#project-form-error").classList.remove("hidden");
+    }
+  });
+
+  // Settings modal
+  $("#btn-open-settings").addEventListener("click", openSettingsModal);
+  $("#active-model-btn").addEventListener("click", openSettingsModal);
+  $("#btn-open-connect").addEventListener("click", openConnectModal);
+
+  $("#profile-select").addEventListener("change", (e) => {
+    populateProfileFields(e.target.value);
+  });
+  $("#profile-provider").addEventListener("change", (e) => {
+    toggleProviderFields(e.target.value);
+    syncCurrentProfileEdits();
+  });
+  ["#profile-base-url", "#profile-model-name", "#profile-litert-path", "#profile-litert-backend"].forEach(
+    (sel) => $(sel).addEventListener("input", syncCurrentProfileEdits)
+  );
+
+  $("#btn-discover-models").addEventListener("click", async () => {
+    syncCurrentProfileEdits();
+    const baseUrl = $("#profile-base-url").value.trim();
+    if (!baseUrl) return;
+    $("#discover-status").textContent = "Checking endpoint…";
+    try {
+      const res = await apiFetch(`/api/models/discover?base_url=${encodeURIComponent(baseUrl)}`);
+      const chips = $("#discovered-models");
+      chips.innerHTML = "";
+      if (res.reachable && res.models.length) {
+        $("#discover-status").textContent = `Connected — ${res.models.length} model(s) found (click to select):`;
+        chips.classList.remove("hidden");
+        for (const modelId of res.models) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "model-chip";
+          btn.textContent = modelId;
+          btn.addEventListener("click", () => {
+            $("#profile-model-name").value = modelId;
+            syncCurrentProfileEdits();
+            showToast(`Selected ${modelId}`);
+          });
+          chips.appendChild(btn);
+        }
+      } else if (res.reachable) {
+        $("#discover-status").textContent = "Server reachable, but no models reported yet.";
+        chips.classList.add("hidden");
+      } else {
+        $("#discover-status").textContent = `Not reachable: ${res.error || "check server URL"}`;
+        chips.classList.add("hidden");
+      }
+    } catch (err) {
+      $("#discover-status").textContent = err.message;
+    }
+  });
+
+  $("#btn-save-settings").addEventListener("click", async () => {
+    syncCurrentProfileEdits();
+    const payload = {
+      active_profile_id: $("#profile-select").value,
+      profiles: state.settings.profiles,
+      lightweight_preset: $("#setting-lightweight").checked,
+      auto_approve_commands: $("#setting-auto-approve").checked,
+      demo_mode: $("#setting-demo-mode").checked,
+      system_instructions: $("#setting-system-instructions").value,
+    };
+    const newPin = $("#setting-pin").value.trim();
+    if (newPin) payload.access_pin = newPin;
+
+    try {
+      const updated = await apiFetch("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      state.settings = updated;
+      if (updated.new_token) {
+        state.token = updated.new_token;
+        localStorage.setItem("ag_studio_token", state.token);
+      }
+      state.health = await fetch("/api/health").then((r) => r.json());
+      updateHeaderBadges();
+      $("#settings-modal").classList.add("hidden");
+      showToast("Settings saved");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // Modal close buttons & backdrop click
+  $$("[data-close-modal]").forEach((btn) =>
+    btn.addEventListener("click", () =>
+      $(`#${btn.dataset.closeModal}`).classList.add("hidden")
+    )
+  );
+  $$(".modal-overlay").forEach((overlay) => {
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay && overlay.id !== "pin-overlay") {
+        overlay.classList.add("hidden");
+      }
+    });
+  });
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  bindEvents();
+  bootstrap();
+});

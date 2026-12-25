@@ -1,0 +1,153 @@
+"""Persistent configuration and provider presets for Antigravity Studio."""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import secrets
+from pathlib import Path
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+APP_DATA_DIR = Path(
+    os.environ.get("ANTIGRAVITY_STUDIO_HOME", Path.home() / ".antigravity-studio")
+).expanduser()
+CONFIG_FILE = APP_DATA_DIR / "config.json"
+DB_FILE = APP_DATA_DIR / "studio.db"
+UPLOADS_DIR = APP_DATA_DIR / "uploads"
+TRAJECTORIES_DIR = APP_DATA_DIR / "trajectories"
+
+
+class ModelProfile(BaseModel):
+    """A saved local model connection profile."""
+
+    id: str
+    name: str
+    provider: Literal["openai", "litert"] = "openai"
+    base_url: str = "http://localhost:11434/v1"
+    model: str = "gemma4:12b"
+    model_path: str = ""
+    litert_backend: Literal["gpu", "npu", "cpu"] = "gpu"
+    notes: str = ""
+
+
+class AppSettings(BaseModel):
+    """Top-level persistent settings for Antigravity Studio."""
+
+    active_profile_id: str = "mac-mlx"
+    profiles: list[ModelProfile] = Field(default_factory=list)
+    auto_approve_commands: bool = False
+    lightweight_preset: bool = True
+    system_instructions: str = (
+        "You are a focused, pragmatic software engineering assistant working inside "
+        "the user's local project workspace. Keep explanations clear and concise, inspect "
+        "relevant files before making edits, and verify your changes when appropriate."
+    )
+    access_pin: str = ""  # Optional PIN for private LAN / Tailscale access
+    auth_secret: str = Field(default_factory=lambda: secrets.token_hex(24))
+    demo_mode: bool = False
+
+
+def default_profiles() -> list[ModelProfile]:
+    """Return sensible cross-platform defaults for MacBook Air (MLX) and Windows 11."""
+    return [
+        ModelProfile(
+            id="mac-mlx",
+            name="MacBook Air · Gemma 4 12B MLX (Ollama)",
+            provider="openai",
+            base_url="http://localhost:11434/v1",
+            model="gemma4:12b-mlx",
+            notes="Apple Silicon MLX-accelerated Gemma 4 12B via Ollama.",
+        ),
+        ModelProfile(
+            id="mac-mlx-server",
+            name="MacBook Air · mlx_lm.server",
+            provider="openai",
+            base_url="http://localhost:8080/v1",
+            model="mlx-community/gemma-4-12b-it-4bit",
+            notes="Direct Apple MLX OpenAI-compatible server (mlx_lm.server --port 8080).",
+        ),
+        ModelProfile(
+            id="win-ollama",
+            name="Windows 11 PC · Gemma 4 12B (Ollama)",
+            provider="openai",
+            base_url="http://localhost:11434/v1",
+            model="gemma4:12b",
+            notes="Local Gemma 4 12B running on Windows 11 via Ollama.",
+        ),
+        ModelProfile(
+            id="lm-studio",
+            name="LM Studio (Local OpenAI API)",
+            provider="openai",
+            base_url="http://localhost:1234/v1",
+            model="gemma4:12b",
+            notes="LM Studio local server (supports MLX on Mac and GGUF/CUDA on Windows).",
+        ),
+        ModelProfile(
+            id="litert-local",
+            name="LiteRT-LM (On-Device .litertlm)",
+            provider="litert",
+            base_url="",
+            model="",
+            model_path=str(Path.home() / ".litert-lm/models/gemma4-12b/model.litertlm"),
+            litert_backend="gpu",
+            notes="Managed on-device LiteRT-LM runtime via LiteRTAgentConfig.",
+        ),
+    ]
+
+
+def _default_profile_id_for_os() -> str:
+    if platform.system() == "Darwin":
+        return "mac-mlx"
+    if platform.system() == "Windows":
+        return "win-ollama"
+    return "win-ollama"
+
+
+def ensure_app_dirs() -> None:
+    """Create persistent studio directories if they do not exist."""
+    for directory in (APP_DATA_DIR, UPLOADS_DIR, TRAJECTORIES_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+
+
+def load_settings() -> AppSettings:
+    """Load settings from disk, creating defaults on first run."""
+    ensure_app_dirs()
+    if CONFIG_FILE.exists():
+        try:
+            raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            settings = AppSettings.model_validate(raw)
+            if not settings.profiles:
+                settings.profiles = default_profiles()
+            return settings
+        except Exception:
+            pass
+
+    settings = AppSettings(
+        active_profile_id=_default_profile_id_for_os(),
+        profiles=default_profiles(),
+        demo_mode=os.environ.get("ANTIGRAVITY_STUDIO_DEMO", "").lower() in ("1", "true", "yes"),
+    )
+    save_settings(settings)
+    return settings
+
+
+def save_settings(settings: AppSettings) -> AppSettings:
+    """Persist settings to disk atomically."""
+    ensure_app_dirs()
+    tmp_path = CONFIG_FILE.with_suffix(".tmp")
+    tmp_path.write_text(settings.model_dump_json(indent=2), encoding="utf-8")
+    tmp_path.replace(CONFIG_FILE)
+    return settings
+
+
+def get_active_profile(settings: AppSettings) -> ModelProfile:
+    """Return the active ModelProfile, falling back to the first profile."""
+    for profile in settings.profiles:
+        if profile.id == settings.active_profile_id:
+            return profile
+    if settings.profiles:
+        return settings.profiles[0]
+    return default_profiles()[0]
