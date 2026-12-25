@@ -71,6 +71,7 @@ class AppSettings(BaseModel):
     access_pin: str = ""  # Optional PIN for private LAN / Tailscale access
     auth_secret: str = Field(default_factory=lambda: secrets.token_hex(24))
     demo_mode: bool = False
+    host_env: dict[str, str] = Field(default_factory=dict)
 
 
 def default_profiles() -> list[ModelProfile]:

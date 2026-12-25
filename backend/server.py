@@ -53,16 +53,37 @@ from .workspace_fs import (
     read_workspace_file,
     write_workspace_file,
 )
+from .host_tools import (
+    apply_saved_env_to_process,
+    get_host_env_snapshot,
+    read_git_version,
+    resolve_cd_command,
+    restart_ollama,
+    spawn_terminal_process,
+    update_host_env,
+)
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+BOOT_ID = uuid.uuid4().hex[:12]
 
 agent_manager = AgentSessionManager()
 session_sockets: dict[str, set[WebSocket]] = {}
+
+_reboot_handler: Optional[Any] = None
+_reboot_in_progress = False
+
+
+def register_reboot_handler(handler: Any) -> None:
+    """Register a callback from main.py that exits with RESTART_EXIT_CODE (42)."""
+    global _reboot_handler
+    _reboot_handler = handler
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     ensure_app_dirs()
+    settings = load_settings()
+    apply_saved_env_to_process(settings.host_env)
     await storage.init_db()
     # Ensure at least one default project exists on first launch
     projects = await storage.list_projects()
@@ -130,6 +151,9 @@ async def health() -> dict[str, Any]:
     profile = get_active_profile(settings)
     return {
         "status": "ok",
+        "boot_id": BOOT_ID,
+        "supervised": os.environ.get("ANTIGRAVITY_STUDIO_SUPERVISED") == "1",
+        "git": read_git_version(),
         "sdk_available": SDK_AVAILABLE,
         "sdk_import_error": SDK_IMPORT_ERROR,
         "demo_mode": settings.demo_mode or not SDK_AVAILABLE,
@@ -742,6 +766,234 @@ async def ws_session(
         pass
     finally:
         session_sockets.get(session_id, set()).discard(websocket)
+
+
+# ---------- Remote Server Update & Reboot ----------
+
+
+@app.post("/api/server/reboot")
+async def api_server_reboot(
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    global _reboot_in_progress
+    if _reboot_handler is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Reboot is unavailable in --reload dev mode. Launch via start.sh / start.ps1 or main.py.",
+        )
+    if _reboot_in_progress:
+        return {
+            "status": "rebooting",
+            "boot_id": BOOT_ID,
+            "supervised": os.environ.get("ANTIGRAVITY_STUDIO_SUPERVISED") == "1",
+        }
+    _reboot_in_progress = True
+
+    async def _trigger_delayed_reboot() -> None:
+        await asyncio.sleep(0.45)
+        try:
+            await agent_manager.close_all()
+        except Exception:
+            pass
+        if _reboot_handler is not None:
+            _reboot_handler()
+
+    asyncio.create_task(_trigger_delayed_reboot())
+    return {
+        "status": "rebooting",
+        "boot_id": BOOT_ID,
+        "supervised": os.environ.get("ANTIGRAVITY_STUDIO_SUPERVISED") == "1",
+    }
+
+
+# ---------- Host Environment & Ollama Controls ----------
+
+
+class HostEnvUpdateRequest(BaseModel):
+    env: dict[str, Optional[str]]
+    persist_os: bool = True
+    restart_ollama: bool = False
+
+
+@app.get("/api/host/env")
+async def api_get_host_env(
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    return get_host_env_snapshot(settings.host_env)
+
+
+@app.put("/api/host/env")
+async def api_update_host_env(
+    req: HostEnvUpdateRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    new_saved, warnings = update_host_env(
+        updates=req.env,
+        existing_saved=settings.host_env,
+        persist_os=req.persist_os,
+    )
+    settings.host_env = new_saved
+    save_settings(settings)
+
+    ollama_result: Optional[dict[str, Any]] = None
+    if req.restart_ollama:
+        ollama_result = await restart_ollama(settings.host_env)
+
+    snapshot = get_host_env_snapshot(settings.host_env)
+    snapshot["warnings"] = warnings
+    snapshot["ollama_restart"] = ollama_result
+    return snapshot
+
+
+@app.post("/api/host/ollama/restart")
+async def api_restart_ollama(
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    return await restart_ollama(settings.host_env)
+
+
+# ---------- Remote Host Terminal WebSocket ----------
+
+
+@app.websocket("/ws/terminal")
+async def ws_terminal(
+    websocket: WebSocket,
+    token: Optional[str] = Query(default=None),
+    project_id: Optional[str] = Query(default=None),
+) -> None:
+    settings = load_settings()
+    if settings.access_pin:
+        expected = _compute_token(settings)
+        if not token or not hmac.compare_digest(token, expected):
+            await websocket.close(code=4401)
+            return
+
+    await websocket.accept()
+
+    cwd = Path.cwd()
+    if project_id:
+        proj = await storage.get_project(project_id)
+        if proj and Path(proj["path"]).is_dir():
+            cwd = Path(proj["path"])
+
+    active_proc: Optional[asyncio.subprocess.Process] = None
+    active_task: Optional[asyncio.Task[Any]] = None
+
+    async def _send(payload: dict[str, Any]) -> None:
+        try:
+            await websocket.send_json(payload)
+        except Exception:
+            pass
+
+    await _send(
+        {
+            "type": "ready",
+            "cwd": str(cwd),
+            "platform": platform.system(),
+            "hostname": socket.gethostname(),
+        }
+    )
+
+    async def _run_command(cmd: str) -> None:
+        nonlocal active_proc, cwd
+        cd_target = resolve_cd_command(cmd, cwd)
+        if cd_target is not None:
+            if cd_target.is_dir():
+                cwd = cd_target
+                await _send({"type": "cwd", "cwd": str(cwd)})
+                await _send({"type": "done", "exit_code": 0, "cwd": str(cwd)})
+            else:
+                await _send(
+                    {
+                        "type": "output",
+                        "data": f"cd: no such directory: {cd_target}\n",
+                    }
+                )
+                await _send({"type": "done", "exit_code": 1, "cwd": str(cwd)})
+            return
+
+        current_settings = load_settings()
+        try:
+            proc = await spawn_terminal_process(cmd, cwd, current_settings.host_env)
+            active_proc = proc
+            await _send({"type": "started", "command": cmd, "cwd": str(cwd)})
+
+            assert proc.stdout is not None
+            while True:
+                chunk = await proc.stdout.read(2048)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                await _send({"type": "output", "data": text})
+
+            code = await proc.wait()
+            await _send({"type": "done", "exit_code": code, "cwd": str(cwd)})
+        except asyncio.CancelledError:
+            if active_proc and active_proc.returncode is None:
+                try:
+                    active_proc.terminate()
+                except Exception:
+                    pass
+            await _send({"type": "output", "data": "\n^C (terminated)\n"})
+            await _send({"type": "done", "exit_code": 130, "cwd": str(cwd)})
+        except Exception as exc:
+            await _send({"type": "output", "data": f"Error: {exc}\n"})
+            await _send({"type": "done", "exit_code": 1, "cwd": str(cwd)})
+        finally:
+            active_proc = None
+
+    try:
+        while True:
+            msg = await websocket.receive_json()
+            mtype = msg.get("type")
+
+            if mtype == "set_cwd":
+                raw_path = str(msg.get("path", "")).strip()
+                if raw_path == "~":
+                    target = Path.home()
+                else:
+                    target = Path(raw_path).expanduser()
+                if target.is_dir():
+                    cwd = target.resolve()
+                    await _send({"type": "cwd", "cwd": str(cwd)})
+                else:
+                    await _send({"type": "output", "data": f"Directory not found: {raw_path}\n"})
+                continue
+
+            if mtype == "kill":
+                if active_proc and active_proc.returncode is None:
+                    try:
+                        active_proc.terminate()
+                    except Exception:
+                        pass
+                if active_task and not active_task.done():
+                    active_task.cancel()
+                continue
+
+            if mtype == "run":
+                cmd = str(msg.get("command", "")).strip()
+                if not cmd:
+                    continue
+                if active_task and not active_task.done():
+                    await _send(
+                        {
+                            "type": "output",
+                            "data": "[A command is already running — click Stop first.]\n",
+                        }
+                    )
+                    continue
+                active_task = asyncio.create_task(_run_command(cmd))
+
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if active_proc and active_proc.returncode is None:
+            try:
+                active_proc.terminate()
+            except Exception:
+                pass
+        if active_task and not active_task.done():
+            active_task.cancel()
 
 
 # ---------- Static PWA Frontend ----------

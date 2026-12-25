@@ -19,6 +19,14 @@ const state = {
   swRegistration: null,
   openFilePath: null,
   openFileOriginal: "",
+  hostEnvCustom: {},
+  hostEnvDeletedKeys: [],
+  termWs: null,
+  termCwd: "",
+  termRunning: false,
+  termHistory: [],
+  termHistoryIdx: -1,
+  rebootInProgress: false,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -1100,6 +1108,8 @@ function openSettingsModal() {
     state.settings.mcp_servers = [];
   }
   renderMcpServers();
+  loadHostEnvIntoSettings();
+  updateServerVersionInfo();
 
   $("#settings-modal").classList.remove("hidden");
 }
@@ -1190,6 +1200,287 @@ async function openConnectModal() {
   }
 }
 
+/* ---------- Host Environment & Ollama Controls ---------- */
+
+function updateServerVersionInfo() {
+  const el = $("#server-version-info");
+  if (!el) return;
+  const g = state.health?.git;
+  if (g && g.is_git && g.commit) {
+    const mode = state.health.supervised ? "supervised" : "direct";
+    const dirty = g.dirty ? " *" : "";
+    el.textContent = `${g.branch || "HEAD"} @ ${g.commit}${dirty} (${mode})`;
+    el.title = g.subject || "";
+  } else {
+    el.textContent = state.health?.supervised ? "Supervised mode" : "Direct mode";
+  }
+}
+
+async function loadHostEnvIntoSettings() {
+  const statusEl = $("#host-env-status");
+  if (statusEl) statusEl.textContent = "";
+  state.hostEnvDeletedKeys = [];
+  try {
+    const data = await apiFetch("/api/host/env");
+    const ollama = data.ollama || {};
+    $("#env-ollama-context").value = ollama.OLLAMA_CONTEXT_LENGTH || "";
+    $("#env-ollama-kv-cache").value = ollama.OLLAMA_KV_CACHE_TYPE || "";
+    $("#env-ollama-flash").value = ollama.OLLAMA_FLASH_ATTENTION || "";
+    $("#env-ollama-keep-alive").value = ollama.OLLAMA_KEEP_ALIVE || "";
+    $("#env-ollama-parallel").value = ollama.OLLAMA_NUM_PARALLEL || "";
+    $("#env-ollama-host").value = ollama.OLLAMA_HOST || "";
+    state.hostEnvCustom = { ...(data.custom || {}) };
+    renderHostEnvCustom();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Could not load host env: ${err.message}`;
+  }
+}
+
+function renderHostEnvCustom() {
+  const list = $("#host-env-custom-list");
+  if (!list) return;
+  list.innerHTML = "";
+  const entries = Object.entries(state.hostEnvCustom || {});
+  if (!entries.length) {
+    list.innerHTML = `<p class="muted small-text" style="margin:0">No custom environment variables saved yet.</p>`;
+    return;
+  }
+  for (const [key, val] of entries) {
+    const row = document.createElement("div");
+    row.className = "mcp-item";
+    row.innerHTML = `
+      <div class="mcp-item-info">
+        <div style="min-width:0">
+          <div class="mono" style="font-weight:500;font-size:12.5px">${escapeHtml(key)}</div>
+          <div class="mcp-item-cmd" title="${escapeHtml(val)}">${escapeHtml(val)}</div>
+        </div>
+      </div>
+      <button type="button" class="icon-btn" title="Remove variable" aria-label="Remove">✕</button>
+    `;
+    row.querySelector("button").addEventListener("click", () => {
+      delete state.hostEnvCustom[key];
+      if (!state.hostEnvDeletedKeys.includes(key)) {
+        state.hostEnvDeletedKeys.push(key);
+      }
+      renderHostEnvCustom();
+    });
+    list.appendChild(row);
+  }
+}
+
+async function applyHostEnv({ restartOllama = false } = {}) {
+  const statusEl = $("#host-env-status");
+  const envPayload = {
+    OLLAMA_CONTEXT_LENGTH: $("#env-ollama-context").value.trim(),
+    OLLAMA_KV_CACHE_TYPE: $("#env-ollama-kv-cache").value.trim(),
+    OLLAMA_FLASH_ATTENTION: $("#env-ollama-flash").value.trim(),
+    OLLAMA_KEEP_ALIVE: $("#env-ollama-keep-alive").value.trim(),
+    OLLAMA_NUM_PARALLEL: $("#env-ollama-parallel").value.trim(),
+    OLLAMA_HOST: $("#env-ollama-host").value.trim(),
+    ...state.hostEnvCustom,
+  };
+  for (const delKey of state.hostEnvDeletedKeys) {
+    if (!(delKey in envPayload)) {
+      envPayload[delKey] = "";
+    }
+  }
+  const persistOs = $("#host-env-persist-os").checked;
+  if (statusEl) {
+    statusEl.textContent = restartOllama ? "Applying env & restarting Ollama…" : "Applying env…";
+  }
+  try {
+    const res = await apiFetch("/api/host/env", {
+      method: "PUT",
+      body: JSON.stringify({
+        env: envPayload,
+        persist_os: persistOs,
+        restart_ollama: restartOllama,
+      }),
+    });
+    state.hostEnvDeletedKeys = [];
+    state.hostEnvCustom = { ...(res.custom || {}) };
+    renderHostEnvCustom();
+
+    const parts = ["Environment updated"];
+    if (res.ollama_restart) {
+      parts.push(res.ollama_restart.message || (res.ollama_restart.ok ? "Ollama restarted" : "Ollama restart failed"));
+    }
+    if (res.warnings && res.warnings.length) {
+      parts.push(`Warnings: ${res.warnings.join("; ")}`);
+    }
+    const summary = parts.join(" · ");
+    if (statusEl) statusEl.textContent = summary;
+    showToast(summary);
+
+    if (restartOllama) {
+      const baseUrl = $("#profile-base-url").value.trim();
+      if (baseUrl) {
+        apiFetch(`/api/models/runtime?base_url=${encodeURIComponent(baseUrl)}`)
+          .then((rt) => {
+            if (rt && rt.supported) renderOllamaRuntimeStatus(rt.loaded);
+          })
+          .catch(() => {});
+      }
+    }
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Error: ${err.message}`;
+    showToast(err.message);
+  }
+}
+
+/* ---------- Remote Update & Reboot ---------- */
+
+async function triggerUpdateAndReboot() {
+  if (state.rebootInProgress) return;
+  if (
+    !confirm(
+      "Pull the latest updates from GitHub and restart Antigravity Studio? Any active agent stream will be interrupted."
+    )
+  ) {
+    return;
+  }
+
+  state.rebootInProgress = true;
+  $("#settings-modal").classList.add("hidden");
+  $("#reboot-overlay").classList.remove("hidden");
+  $("#reboot-actions").classList.add("hidden");
+  $("#reboot-message").textContent =
+    "Pulling latest changes from GitHub and restarting Antigravity Studio…";
+  $("#reboot-meta").textContent = "Elapsed: 0s";
+
+  const oldBootId = state.health?.boot_id || "";
+  const startedAt = Date.now();
+  let sawDown = false;
+
+  const elapsedTimer = setInterval(() => {
+    const sec = Math.floor((Date.now() - startedAt) / 1000);
+    $("#reboot-meta").textContent = `Elapsed: ${sec}s`;
+    if (sec >= 20) {
+      $("#reboot-actions").classList.remove("hidden");
+    }
+  }, 1000);
+
+  try {
+    await apiFetch("/api/server/reboot", { method: "POST" });
+  } catch (err) {
+    clearInterval(elapsedTimer);
+    state.rebootInProgress = false;
+    $("#reboot-overlay").classList.add("hidden");
+    showToast(`Reboot failed: ${err.message}`);
+    return;
+  }
+
+  const pollHealth = async () => {
+    try {
+      const resp = await fetch(`/api/health?_=${Date.now()}`, { cache: "no-store" });
+      if (!resp.ok) {
+        sawDown = true;
+        return;
+      }
+      const data = await resp.json();
+      if (data.status === "ok" && ((oldBootId && data.boot_id && data.boot_id !== oldBootId) || sawDown)) {
+        clearInterval(elapsedTimer);
+        clearInterval(pollTimer);
+        $("#reboot-message").textContent = "Server is back online! Reloading workspace…";
+        setTimeout(() => location.reload(), 400);
+      }
+    } catch {
+      sawDown = true;
+    }
+  };
+
+  const pollTimer = setInterval(pollHealth, 1500);
+}
+
+/* ---------- Host Terminal ---------- */
+
+function appendTerminalOutput(text) {
+  const out = $("#terminal-output");
+  if (!out) return;
+  const combined = out.textContent + text;
+  out.textContent = combined.length > 120000 ? combined.slice(-100000) : combined;
+  out.scrollTop = out.scrollHeight;
+}
+
+function setTerminalRunning(running) {
+  state.termRunning = running;
+  $("#btn-term-kill").classList.toggle("hidden", !running);
+  $("#btn-term-run").classList.toggle("hidden", running);
+}
+
+function ensureTerminalConnected() {
+  if (state.termWs && (state.termWs.readyState === WebSocket.OPEN || state.termWs.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const params = new URLSearchParams();
+  if (state.token) params.set("token", state.token);
+  if (state.activeProjectId) params.set("project_id", state.activeProjectId);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  const ws = new WebSocket(`${proto}://${location.host}/ws/terminal${qs}`);
+  state.termWs = ws;
+
+  ws.onmessage = (event) => {
+    const msg = JSON.parse(event.data);
+    if (msg.type === "ready") {
+      state.termCwd = msg.cwd || "";
+      $("#terminal-cwd").textContent = state.termCwd || "~";
+      $("#terminal-cwd").title = state.termCwd || "";
+      if (!$("#terminal-output").textContent) {
+        appendTerminalOutput(
+          `Connected to ${msg.hostname || "host"} (${msg.platform || "OS"}) — ${state.termCwd}\n`
+        );
+      }
+    } else if (msg.type === "cwd") {
+      state.termCwd = msg.cwd || "";
+      $("#terminal-cwd").textContent = state.termCwd || "~";
+      $("#terminal-cwd").title = state.termCwd || "";
+    } else if (msg.type === "started") {
+      setTerminalRunning(true);
+    } else if (msg.type === "output") {
+      appendTerminalOutput(msg.data || "");
+    } else if (msg.type === "done") {
+      setTerminalRunning(false);
+      if (msg.cwd) {
+        state.termCwd = msg.cwd;
+        $("#terminal-cwd").textContent = state.termCwd;
+        $("#terminal-cwd").title = state.termCwd;
+      }
+      if (typeof msg.exit_code === "number" && msg.exit_code !== 0) {
+        appendTerminalOutput(`[exit ${msg.exit_code}]\n`);
+      }
+    }
+  };
+
+  ws.onclose = () => {
+    setTerminalRunning(false);
+    if (state.termWs === ws) {
+      state.termWs = null;
+    }
+  };
+}
+
+function runTerminalCommand(rawCmd) {
+  const cmd = String(rawCmd || "").trim();
+  if (!cmd) return;
+  if (!state.termWs || state.termWs.readyState !== WebSocket.OPEN) {
+    ensureTerminalConnected();
+    showToast("Connecting terminal… try again in a moment.");
+    return;
+  }
+  if (state.termRunning) {
+    showToast("A command is already running — click Stop first.");
+    return;
+  }
+  if (state.termHistory[state.termHistory.length - 1] !== cmd) {
+    state.termHistory.push(cmd);
+    if (state.termHistory.length > 60) state.termHistory.shift();
+  }
+  state.termHistoryIdx = state.termHistory.length;
+  appendTerminalOutput(`\n$ ${cmd}\n`);
+  state.termWs.send(JSON.stringify({ type: "run", command: cmd }));
+}
+
 /* ---------- Event Wiring ---------- */
 
 function bindEvents() {
@@ -1252,7 +1543,12 @@ function bindEvents() {
       });
       $("#inspector-files-view").classList.toggle("hidden", tab !== "files");
       $("#inspector-git-view").classList.toggle("hidden", tab !== "git");
+      $("#inspector-terminal-view").classList.toggle("hidden", tab !== "terminal");
       if (tab === "git") refreshGitView();
+      if (tab === "terminal") {
+        ensureTerminalConnected();
+        $("#terminal-input").focus();
+      }
     });
   });
 
@@ -1533,6 +1829,82 @@ function bindEvents() {
     }
   });
 
+  // Update & Reboot
+  $("#btn-update-reboot").addEventListener("click", triggerUpdateAndReboot);
+  $("#btn-settings-reboot").addEventListener("click", triggerUpdateAndReboot);
+  $("#btn-reboot-reload").addEventListener("click", () => location.reload());
+
+  // Host Environment & Ollama Controls
+  $("#btn-add-host-env").addEventListener("click", () => {
+    const key = $("#host-env-new-key").value.trim();
+    const val = $("#host-env-new-val").value.trim();
+    if (!key || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      showToast("Enter a valid environment variable name (letters, digits, underscore).");
+      return;
+    }
+    state.hostEnvCustom[key] = val;
+    state.hostEnvDeletedKeys = state.hostEnvDeletedKeys.filter((k) => k !== key);
+    $("#host-env-new-key").value = "";
+    $("#host-env-new-val").value = "";
+    renderHostEnvCustom();
+  });
+  $("#btn-apply-host-env").addEventListener("click", () =>
+    applyHostEnv({ restartOllama: false })
+  );
+  $("#btn-apply-restart-ollama").addEventListener("click", () =>
+    applyHostEnv({ restartOllama: true })
+  );
+
+  // Host Terminal
+  $("#terminal-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const input = $("#terminal-input");
+    const cmd = input.value;
+    input.value = "";
+    runTerminalCommand(cmd);
+  });
+  $("#terminal-input").addEventListener("keydown", (e) => {
+    if (e.key === "ArrowUp") {
+      if (!state.termHistory.length) return;
+      e.preventDefault();
+      state.termHistoryIdx = Math.max(0, state.termHistoryIdx - 1);
+      e.target.value = state.termHistory[state.termHistoryIdx] || "";
+    } else if (e.key === "ArrowDown") {
+      if (!state.termHistory.length) return;
+      e.preventDefault();
+      state.termHistoryIdx = Math.min(state.termHistory.length, state.termHistoryIdx + 1);
+      e.target.value = state.termHistory[state.termHistoryIdx] || "";
+    }
+  });
+  $("#btn-term-kill").addEventListener("click", () => {
+    if (state.termWs && state.termWs.readyState === WebSocket.OPEN) {
+      state.termWs.send(JSON.stringify({ type: "kill" }));
+    }
+  });
+  $("#btn-term-clear").addEventListener("click", () => {
+    $("#terminal-output").textContent = "";
+  });
+  $("#btn-term-cwd-home").addEventListener("click", () => {
+    ensureTerminalConnected();
+    if (state.termWs && state.termWs.readyState === WebSocket.OPEN) {
+      state.termWs.send(JSON.stringify({ type: "set_cwd", path: "~" }));
+    }
+  });
+  $("#btn-term-cwd-project").addEventListener("click", () => {
+    const proj = state.projects.find((p) => p.id === state.activeProjectId);
+    if (!proj) return;
+    ensureTerminalConnected();
+    if (state.termWs && state.termWs.readyState === WebSocket.OPEN) {
+      state.termWs.send(JSON.stringify({ type: "set_cwd", path: proj.path }));
+    }
+  });
+  $$("[data-term-cmd]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      ensureTerminalConnected();
+      runTerminalCommand(btn.dataset.termCmd);
+    });
+  });
+
   // Modal close buttons & backdrop click
   $$("[data-close-modal]").forEach((btn) =>
     btn.addEventListener("click", () =>
@@ -1541,7 +1913,11 @@ function bindEvents() {
   );
   $$(".modal-overlay").forEach((overlay) => {
     overlay.addEventListener("click", (e) => {
-      if (e.target === overlay && overlay.id !== "pin-overlay") {
+      if (
+        e.target === overlay &&
+        overlay.id !== "pin-overlay" &&
+        overlay.id !== "reboot-overlay"
+      ) {
         overlay.classList.add("hidden");
       }
     });

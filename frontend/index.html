@@ -69,6 +69,10 @@
       </div>
 
       <div class="sidebar-footer">
+        <button id="btn-update-reboot" class="sidebar-footer-btn">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M16 10a6 6 0 10-1.6 4.1M16 10V6m0 4h-4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Update &amp; Reboot</span>
+        </button>
         <button id="btn-open-connect" class="sidebar-footer-btn">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="6" y="2.5" width="8" height="15" rx="2"/><path d="M9.5 14.5h1" stroke-linecap="round"/></svg>
           <span>Connect Pixel / Devices</span>
@@ -158,12 +162,13 @@
       </footer>
     </main>
 
-    <!-- Right Inspector Pane: Files & Git -->
-    <aside id="inspector-pane" class="pane inspector-pane" aria-label="Workspace Files and Git">
+    <!-- Right Inspector Pane: Files, Git & Terminal -->
+    <aside id="inspector-pane" class="pane inspector-pane" aria-label="Workspace Files, Git, and Terminal">
       <div class="pane-header inspector-tabs">
         <div class="tab-group" role="tablist">
           <button class="tab-btn active" data-inspector-tab="files" role="tab" aria-selected="true">Files</button>
           <button class="tab-btn" data-inspector-tab="git" role="tab" aria-selected="false">Git</button>
+          <button class="tab-btn" data-inspector-tab="terminal" role="tab" aria-selected="false">Terminal</button>
         </div>
         <button id="btn-refresh-inspector" class="icon-btn" title="Refresh workspace" aria-label="Refresh">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M16 10a6 6 0 10-1.6 4.1M16 10V6m0 4h-4" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -191,6 +196,40 @@
       <!-- Git View -->
       <div id="inspector-git-view" class="inspector-body hidden">
         <div id="git-content" class="git-content"></div>
+      </div>
+
+      <!-- Host Terminal View -->
+      <div id="inspector-terminal-view" class="inspector-body terminal-view hidden">
+        <div class="terminal-toolbar">
+          <span id="terminal-cwd" class="terminal-cwd mono" title="Current working directory">~</span>
+          <div class="terminal-toolbar-actions">
+            <button id="btn-term-cwd-project" type="button" class="btn btn-ghost btn-xs" title="Jump to active project folder">Project</button>
+            <button id="btn-term-cwd-home" type="button" class="btn btn-ghost btn-xs" title="Jump to home directory">~</button>
+            <button id="btn-term-clear" type="button" class="btn btn-ghost btn-xs" title="Clear output">Clear</button>
+          </div>
+        </div>
+        <div class="terminal-quick-cmds">
+          <button type="button" class="term-chip" data-term-cmd="ollama ps">ollama ps</button>
+          <button type="button" class="term-chip" data-term-cmd="ollama list">ollama list</button>
+          <button type="button" class="term-chip" data-term-cmd="nvidia-smi">nvidia-smi</button>
+          <button type="button" class="term-chip" data-term-cmd="git status">git status</button>
+          <button type="button" class="term-chip" data-term-cmd="git pull">git pull</button>
+        </div>
+        <pre id="terminal-output" class="terminal-output mono"></pre>
+        <form id="terminal-form" class="terminal-input-row">
+          <span class="terminal-prompt mono">$</span>
+          <input
+            id="terminal-input"
+            class="terminal-input mono"
+            type="text"
+            placeholder="Run command on host PC…"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+          />
+          <button id="btn-term-kill" type="button" class="btn btn-danger btn-xs hidden">Stop</button>
+          <button id="btn-term-run" type="submit" class="btn btn-primary btn-xs">Run</button>
+        </form>
       </div>
     </aside>
 
@@ -389,12 +428,83 @@
           </label>
         </section>
 
+        <!-- Host Environment & Ollama Tuning -->
+        <section class="stack-sm">
+          <span class="section-label">Host Environment &amp; Ollama Settings</span>
+          <p class="muted small-text" style="margin:0">
+            Remotely adjust Ollama and host environment variables without walking over to the host PC.
+          </p>
+          <div class="profile-grid">
+            <div class="field">
+              <label for="env-ollama-context">OLLAMA_CONTEXT_LENGTH</label>
+              <input id="env-ollama-context" class="input mono" type="text" placeholder="e.g. 32768" />
+            </div>
+            <div class="field">
+              <label for="env-ollama-kv-cache">OLLAMA_KV_CACHE_TYPE</label>
+              <select id="env-ollama-kv-cache" class="input mono">
+                <option value="">Default (unset)</option>
+                <option value="f16">f16 (full precision)</option>
+                <option value="q8_0">q8_0 (recommended, ~50% VRAM)</option>
+                <option value="q4_0">q4_0 (lowest VRAM)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="env-ollama-flash">OLLAMA_FLASH_ATTENTION</label>
+              <select id="env-ollama-flash" class="input mono">
+                <option value="">Default (unset)</option>
+                <option value="1">1 (Enabled)</option>
+                <option value="0">0 (Disabled)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="env-ollama-keep-alive">OLLAMA_KEEP_ALIVE</label>
+              <input id="env-ollama-keep-alive" class="input mono" type="text" placeholder="e.g. 15m, 1h, -1" />
+            </div>
+            <div class="field">
+              <label for="env-ollama-parallel">OLLAMA_NUM_PARALLEL</label>
+              <input id="env-ollama-parallel" class="input mono" type="text" placeholder="e.g. 1" />
+            </div>
+            <div class="field">
+              <label for="env-ollama-host">OLLAMA_HOST</label>
+              <input id="env-ollama-host" class="input mono" type="text" placeholder="e.g. 0.0.0.0:11434" />
+            </div>
+          </div>
+
+          <div id="host-env-custom-list" class="stack-sm"></div>
+          <div class="mcp-add-box">
+            <div class="discover-row">
+              <input id="host-env-new-key" class="input mono" type="text" placeholder="CUSTOM_VAR" style="flex:1; min-width:120px" />
+              <input id="host-env-new-val" class="input mono" type="text" placeholder="value" style="flex:1.2; min-width:120px" />
+              <button id="btn-add-host-env" type="button" class="btn btn-secondary btn-sm">Add Var</button>
+            </div>
+          </div>
+
+          <label class="checkbox-row">
+            <input id="host-env-persist-os" type="checkbox" checked />
+            <span>Persist to OS user environment (Windows Registry / macOS <code>launchctl</code>)</span>
+          </label>
+          <div class="discover-row">
+            <button id="btn-apply-host-env" type="button" class="btn btn-secondary btn-sm">Apply Env</button>
+            <button id="btn-apply-restart-ollama" type="button" class="btn btn-primary btn-sm">Apply &amp; Restart Ollama</button>
+            <span id="host-env-status" class="muted small-text"></span>
+          </div>
+        </section>
+
         <!-- Private LAN Security -->
         <section class="stack-sm">
           <span class="section-label">Private Access PIN (Optional)</span>
           <div class="field">
             <input id="setting-pin" class="input" type="password" placeholder="Leave blank to keep unchanged, or set a numeric PIN for LAN access" />
             <span id="pin-status-hint" class="muted small-text"></span>
+          </div>
+        </section>
+
+        <!-- Server Updates & Maintenance -->
+        <section class="stack-sm">
+          <span class="section-label">Server Updates &amp; Maintenance</span>
+          <div class="discover-row" style="justify-content: space-between;">
+            <span id="server-version-info" class="muted small-text mono">Checking version…</span>
+            <button id="btn-settings-reboot" type="button" class="btn btn-secondary btn-sm">Update &amp; Reboot Server</button>
           </div>
         </section>
       </div>
@@ -427,6 +537,19 @@
       </div>
       <div class="modal-actions">
         <button type="button" class="btn btn-primary" data-close-modal="connect-modal">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Rebooting Overlay -->
+  <div id="reboot-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="reboot-title">
+    <div class="modal-card reboot-card">
+      <div class="reboot-spinner" aria-hidden="true"></div>
+      <h2 id="reboot-title">Updating &amp; Rebooting</h2>
+      <p id="reboot-message" class="muted">Pulling latest changes from GitHub and restarting Antigravity Studio…</p>
+      <div id="reboot-meta" class="mono small-text muted">Elapsed: 0s</div>
+      <div id="reboot-actions" class="modal-actions hidden" style="justify-content: center;">
+        <button id="btn-reboot-reload" type="button" class="btn btn-primary btn-sm">Reload Now</button>
       </div>
     </div>
   </div>
