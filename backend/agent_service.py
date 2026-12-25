@@ -26,7 +26,10 @@ try:
         LocalOpenAIAgentConfig,
         policy,
     )
-    from google.antigravity.types import from_file as sdk_from_file
+    from google.antigravity.types import (
+        SessionContinuationMode,
+        from_file as sdk_from_file,
+    )
 
     SDK_AVAILABLE = True
     SDK_IMPORT_ERROR = ""
@@ -35,6 +38,7 @@ except Exception as exc:  # pragma: no cover - depends on local install
     LiteRTAgentConfig = None  # type: ignore[assignment]
     LocalOpenAIAgentConfig = None  # type: ignore[assignment]
     policy = None  # type: ignore[assignment]
+    SessionContinuationMode = None  # type: ignore[assignment]
     sdk_from_file = None  # type: ignore[assignment]
     SDK_AVAILABLE = False
     SDK_IMPORT_ERROR = str(exc)
@@ -230,6 +234,10 @@ class AgentSessionManager:
             "save_dir": str(TRAJECTORIES_DIR),
             "conversation_id": sdk_conversation_id,
         }
+        if SessionContinuationMode is not None:
+            common_kwargs["session_continuation_mode"] = (
+                SessionContinuationMode.CREATE_OR_RESUME
+            )
         if settings.system_instructions.strip():
             common_kwargs["system_instructions"] = settings.system_instructions.strip()
 
