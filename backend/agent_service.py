@@ -218,11 +218,17 @@ class AgentSessionManager:
                 *policy.workspace_only([workspace]),
             ]
 
+        sdk_conversation_id = (
+            session_id
+            if len(session_id) >= 32
+            else str(uuid.uuid5(uuid.NAMESPACE_URL, f"antigravity-studio:{session_id}"))
+        )
+
         common_kwargs: dict[str, Any] = {
             "workspaces": [workspace],
             "policies": policies,
             "save_dir": str(TRAJECTORIES_DIR),
-            "conversation_id": session_id,
+            "conversation_id": sdk_conversation_id,
         }
         if settings.system_instructions.strip():
             common_kwargs["system_instructions"] = settings.system_instructions.strip()

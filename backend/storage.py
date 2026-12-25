@@ -150,7 +150,7 @@ async def get_session(session_id: str) -> Optional[dict[str, Any]]:
 async def create_session(
     project_id: str, title: str = "New Session", model_profile_id: str = ""
 ) -> dict[str, Any]:
-    session_id = uuid.uuid4().hex[:12]
+    session_id = str(uuid.uuid4())
     now = _now_iso()
     async with aiosqlite.connect(DB_FILE) as db:
         await db.execute(
