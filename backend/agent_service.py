@@ -467,10 +467,15 @@ class AgentSessionManager:
             "phase": "prefilling",
             "detail": "",
             "last_activity": started_at,
+            "gen_started_at": None,
             "chunks": 0,
+            "thought_chars": 0,
+            "text_chars": 0,
+            "tool_count": 0,
             "loop_fragment": None,
         }
         stall_timeout = max(0, int(settings.stall_timeout_seconds or 0))
+        prefill_timeout = max(0, int(getattr(settings, "prefill_timeout_seconds", 300) or 0))
         detect_loops = bool(settings.auto_detect_loops)
 
         response = await runtime.agent.chat(payload)
@@ -489,11 +494,15 @@ class AgentSessionManager:
                 return
             async for thought in response.thoughts:
                 if thought:
+                    now = time.monotonic()
                     thought_chunks.append(thought)
                     thought_tail = (thought_tail + thought)[-500:]
                     turn_state["phase"] = "thinking"
-                    turn_state["last_activity"] = time.monotonic()
+                    turn_state["last_activity"] = now
+                    if turn_state["gen_started_at"] is None:
+                        turn_state["gen_started_at"] = now
                     turn_state["chunks"] += 1
+                    turn_state["thought_chars"] += len(thought)
                     await emit({"type": "thought_delta", "delta": thought})
                     if detect_loops:
                         frag = _detect_repetition_loop(thought_tail)
@@ -523,17 +532,22 @@ class AgentSessionManager:
                 turn_state["phase"] = "tool_running"
                 turn_state["detail"] = tool_name
                 turn_state["last_activity"] = time.monotonic()
+                turn_state["tool_count"] += 1
                 await emit({"type": "tool_call", "tool_call": entry})
 
         async def stream_text() -> None:
             nonlocal text_tail
             async for token in response:
                 if token:
+                    now = time.monotonic()
                     text_chunks.append(token)
                     text_tail = (text_tail + token)[-500:]
                     turn_state["phase"] = "writing"
-                    turn_state["last_activity"] = time.monotonic()
+                    turn_state["last_activity"] = now
+                    if turn_state["gen_started_at"] is None:
+                        turn_state["gen_started_at"] = now
                     turn_state["chunks"] += 1
+                    turn_state["text_chars"] += len(token)
                     await emit({"type": "text_delta", "delta": token})
                     if detect_loops:
                         frag = _detect_repetition_loop(text_tail)
@@ -561,15 +575,36 @@ class AgentSessionManager:
                 waiting_approval = bool(
                     self.list_pending_approvals(runtime.session_id)
                 )
+                total_chars = turn_state["thought_chars"] + turn_state["text_chars"]
+                est_tokens = total_chars // 4
+                gen_started = turn_state["gen_started_at"]
+                tok_per_sec = (
+                    round(est_tokens / max(0.5, now - gen_started), 1)
+                    if gen_started is not None and est_tokens > 0
+                    else 0.0
+                )
+
                 if waiting_approval:
                     turn_state["last_activity"] = now
                     phase = "waiting_approval"
                     idle = 0
+                    effective_timeout = 0
                     health_state = "waiting"
                 else:
                     phase = turn_state["phase"]
                     idle = int(now - turn_state["last_activity"])
-                    health_state = "slow" if idle >= 25 else "active"
+                    is_prefill_phase = phase in ("connecting", "prefilling", "tool_running")
+                    if is_prefill_phase:
+                        effective_timeout = (
+                            max(prefill_timeout, stall_timeout)
+                            if prefill_timeout > 0 and stall_timeout > 0
+                            else prefill_timeout
+                        )
+                        slow_after = 60
+                    else:
+                        effective_timeout = stall_timeout
+                        slow_after = 25
+                    health_state = "slow" if idle >= slow_after else "active"
 
                 await emit(
                     {
@@ -580,13 +615,24 @@ class AgentSessionManager:
                         "idle_sec": idle,
                         "state": health_state,
                         "chunks": turn_state["chunks"],
+                        "thought_chars": turn_state["thought_chars"],
+                        "text_chars": turn_state["text_chars"],
+                        "est_tokens": est_tokens,
+                        "tok_per_sec": tok_per_sec,
+                        "effective_timeout": effective_timeout,
                     }
                 )
 
-                if stall_timeout > 0 and not waiting_approval and idle >= stall_timeout:
+                if effective_timeout > 0 and not waiting_approval and idle >= effective_timeout:
+                    phase_label = (
+                        "prompt prefill / tool processing"
+                        if phase in ("connecting", "prefilling", "tool_running")
+                        else "streaming"
+                    )
                     stalled_exc.append(
                         TurnStalledError(
-                            f"Agent produced no activity for {idle}s (timeout: {stall_timeout}s). "
+                            f"Agent produced no activity for {idle}s during {phase_label} "
+                            f"(timeout: {effective_timeout}s). "
                             "Cancelled automatically and reset the runtime — click Retry to try again.",
                             reason="timeout",
                             idle_sec=idle,

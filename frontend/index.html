@@ -294,6 +294,7 @@
             <span id="discover-status" class="muted small-text"></span>
           </div>
           <div id="discovered-models" class="chip-list hidden"></div>
+          <div id="ollama-runtime-status" class="muted small-text hidden"></div>
         </section>
 
         <!-- Agent Safety, Compaction & Tools -->
@@ -359,12 +360,16 @@
           <span class="section-label">Stall Watchdog &amp; Notifications</span>
           <div class="profile-grid">
             <div class="field">
-              <label for="setting-stall-timeout">Auto-Timeout if Idle (seconds, 0 = off)</label>
+              <label for="setting-stall-timeout">Streaming Idle Timeout (sec, 0 = off)</label>
               <input id="setting-stall-timeout" class="input mono" type="number" min="0" max="900" step="15" value="120" />
             </div>
-            <div class="field" style="justify-content: flex-end">
-              <button id="btn-test-notification" type="button" class="btn btn-secondary btn-sm">Enable / Test Notification</button>
+            <div class="field">
+              <label for="setting-prefill-timeout">Prefill Grace Timeout (sec, 0 = off)</label>
+              <input id="setting-prefill-timeout" class="input mono" type="number" min="0" max="1200" step="30" value="300" />
             </div>
+          </div>
+          <div>
+            <button id="btn-test-notification" type="button" class="btn btn-secondary btn-sm">Enable / Test Notification</button>
           </div>
           <label class="checkbox-row">
             <input id="setting-auto-detect-loops" type="checkbox" />

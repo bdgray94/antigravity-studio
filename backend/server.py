@@ -199,6 +199,7 @@ class SettingsUpdateRequest(BaseModel):
     mcp_servers: Optional[list[McpServerEntry]] = None
     send_shortcut: Optional[str] = None
     stall_timeout_seconds: Optional[int] = None
+    prefill_timeout_seconds: Optional[int] = None
     auto_detect_loops: Optional[bool] = None
     notify_on_complete: Optional[bool] = None
     notify_on_approval: Optional[bool] = None
@@ -240,6 +241,8 @@ async def update_settings(
         settings.send_shortcut = req.send_shortcut  # type: ignore[assignment]
     if req.stall_timeout_seconds is not None:
         settings.stall_timeout_seconds = max(0, int(req.stall_timeout_seconds))
+    if req.prefill_timeout_seconds is not None:
+        settings.prefill_timeout_seconds = max(0, int(req.prefill_timeout_seconds))
     if req.auto_detect_loops is not None:
         settings.auto_detect_loops = req.auto_detect_loops
     if req.notify_on_complete is not None:
@@ -264,6 +267,40 @@ async def update_settings(
     return data
 
 
+async def _probe_ollama_ps(base_url: str) -> Optional[list[dict[str, Any]]]:
+    """Query Ollama's /api/ps endpoint (when available) for live GPU % and context length."""
+    clean = base_url.rstrip("/")
+    origin = clean[:-3] if clean.endswith("/v1") else clean
+    ps_url = f"{origin}/api/ps"
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as client:
+            resp = await client.get(ps_url)
+            if resp.status_code != 200:
+                return None
+            payload = resp.json()
+            raw_models = payload.get("models")
+            if not isinstance(raw_models, list):
+                return None
+            loaded: list[dict[str, Any]] = []
+            for item in raw_models:
+                if not isinstance(item, dict):
+                    continue
+                size = int(item.get("size") or 0)
+                size_vram = int(item.get("size_vram") or 0)
+                gpu_pct = round((size_vram / size) * 100) if size > 0 else None
+                loaded.append(
+                    {
+                        "name": item.get("name") or item.get("model") or "",
+                        "context_length": int(item.get("context_length") or 0),
+                        "size_gb": round(size / (1024**3), 2) if size > 0 else 0,
+                        "gpu_percent": gpu_pct,
+                    }
+                )
+            return loaded
+    except Exception:
+        return None
+
+
 @app.get("/api/models/discover")
 async def discover_models(
     base_url: str = Query(..., description="OpenAI-compatible base URL, e.g. http://localhost:11434/v1"),
@@ -281,14 +318,37 @@ async def discover_models(
                 for item in payload.get("data", [])
                 if isinstance(item, dict) and item.get("id")
             ]
-            return {"reachable": True, "endpoint": url, "models": models}
+            ollama_loaded = await _probe_ollama_ps(clean)
+            return {
+                "reachable": True,
+                "endpoint": url,
+                "models": models,
+                "ollama_loaded": ollama_loaded,
+            }
     except Exception as exc:
         return {
             "reachable": False,
             "endpoint": url,
             "models": [],
+            "ollama_loaded": None,
             "error": str(exc),
         }
+
+
+@app.get("/api/models/runtime")
+async def model_runtime(
+    base_url: Optional[str] = Query(default=None),
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    profile = get_active_profile(settings)
+    target_url = (base_url or profile.base_url or "").strip()
+    if not target_url or profile.provider != "openai":
+        return {"supported": False, "loaded": []}
+    loaded = await _probe_ollama_ps(target_url)
+    return {
+        "supported": loaded is not None,
+        "loaded": loaded or [],
+    }
 
 
 # ---------- Projects & Sessions ----------
@@ -642,7 +702,31 @@ async def ws_session(
                             },
                         )
                     except Exception as exc:
-                        err_msg = f"Agent error: {exc}"
+                        raw_err = str(exc)
+                        lower = raw_err.lower()
+                        hint = ""
+                        if (
+                            "context length" in lower
+                            or "prompt is longer" in lower
+                            or "too many tokens" in lower
+                            or "n_ctx" in lower
+                        ):
+                            hint = (
+                                "\n\n**Tip:** Your local server's context window is smaller than this prompt. "
+                                "Increase `OLLAMA_CONTEXT_LENGTH` (or LM Studio's Context Length) and set "
+                                "**Auto-Compaction Threshold** in Settings to ~65–75% of that limit, then start a fresh session."
+                            )
+                        elif (
+                            "compute error" in lower
+                            or "out of memory" in lower
+                            or ("500" in lower and "llama" in lower)
+                        ):
+                            hint = (
+                                "\n\n**Tip:** Your GPU/RAM likely ran out of memory for the KV cache. "
+                                "Enable `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0` (or `q4_0`), "
+                                "or lower `OLLAMA_CONTEXT_LENGTH`, then restart Ollama."
+                            )
+                        err_msg = f"Agent error: {raw_err}{hint}"
                         await broadcast_session_event(
                             session_id,
                             {

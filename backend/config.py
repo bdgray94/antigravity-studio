@@ -56,6 +56,7 @@ class AppSettings(BaseModel):
     mcp_servers: list[McpServerEntry] = Field(default_factory=list)
     send_shortcut: Literal["enter", "shift_enter", "ctrl_enter"] = "shift_enter"
     stall_timeout_seconds: int = 120
+    prefill_timeout_seconds: int = 300
     auto_detect_loops: bool = True
     notify_on_complete: bool = True
     notify_on_approval: bool = True
@@ -63,7 +64,9 @@ class AppSettings(BaseModel):
     system_instructions: str = (
         "You are a focused, pragmatic software engineering assistant working inside "
         "the user's local project workspace. Keep explanations clear and concise, inspect "
-        "relevant files before making edits, and verify your changes when appropriate."
+        "relevant files incrementally (start with top-level structure, skip node_modules, "
+        ".venv, build outputs, and lockfiles, and read targeted ranges instead of dumping "
+        "entire directories), and verify your changes when appropriate."
     )
     access_pin: str = ""  # Optional PIN for private LAN / Tailscale access
     auth_secret: str = Field(default_factory=lambda: secrets.token_hex(24))

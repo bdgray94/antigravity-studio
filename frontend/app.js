@@ -339,7 +339,7 @@ function hideActivityBar() {
 function formatHeartbeatText(ev) {
   const phaseMap = {
     connecting: "Starting agent session",
-    prefilling: "Processing prompt",
+    prefilling: "Prefilling prompt",
     thinking: "Thinking",
     tool_running: ev.detail ? `Running ${ev.detail}` : "Running tool",
     writing: "Writing response",
@@ -350,13 +350,28 @@ function formatHeartbeatText(ev) {
   if (ev.phase === "waiting_approval") {
     return `${label} · ${elapsed}`;
   }
+  const effectiveTimeout =
+    typeof ev.effective_timeout === "number"
+      ? ev.effective_timeout
+      : state.settings?.stall_timeout_seconds ?? 120;
   if (ev.state === "slow") {
-    const timeout = state.settings?.stall_timeout_seconds ?? 120;
-    const timeoutNote = timeout > 0 ? ` · auto-timeout at ${timeout}s` : "";
-    return `Slow / waiting on model — ${ev.idle_sec}s since last token${timeoutNote}`;
+    const timeoutNote = effectiveTimeout > 0 ? ` · auto-timeout at ${effectiveTimeout}s` : "";
+    const reason =
+      ev.phase === "prefilling" || ev.phase === "connecting"
+        ? `Prefilling large prompt (${ev.idle_sec}s elapsed)`
+        : ev.phase === "tool_running"
+        ? `Waiting on ${ev.detail || "tool"} / prefill (${ev.idle_sec}s)`
+        : `Slow / waiting on model — ${ev.idle_sec}s since last token`;
+    return `${reason}${timeoutNote}`;
   }
-  const chunks = ev.chunks ? ` · ${ev.chunks} chunks` : "";
-  return `${label}… · ${elapsed}${chunks}`;
+  const parts = [`${label}…`, elapsed];
+  if (ev.est_tokens > 0) {
+    const rate = ev.tok_per_sec > 0 ? ` (${ev.tok_per_sec} tok/s)` : "";
+    parts.push(`~${ev.est_tokens} tok${rate}`);
+  } else if (ev.chunks) {
+    parts.push(`${ev.chunks} chunks`);
+  }
+  return parts.join(" · ");
 }
 
 function updateSendShortcutHint() {
@@ -1004,6 +1019,40 @@ async function refreshGitView() {
 
 /* ---------- Settings & Connect Modals ---------- */
 
+function renderOllamaRuntimeStatus(loaded) {
+  const el = $("#ollama-runtime-status");
+  if (!el) return;
+  if (!Array.isArray(loaded) || !loaded.length) {
+    el.classList.add("hidden");
+    el.textContent = "";
+    return;
+  }
+  const compaction = parseInt($("#setting-compaction-threshold")?.value, 10) || state.settings?.compaction_threshold || 16384;
+  const summaries = [];
+  const warnings = [];
+  for (const m of loaded) {
+    const gpuStr = typeof m.gpu_percent === "number" ? `${m.gpu_percent}% GPU` : "GPU info n/a";
+    const ctxStr = m.context_length ? `${m.context_length.toLocaleString()} ctx` : "";
+    const sizeStr = m.size_gb ? `${m.size_gb} GB` : "";
+    summaries.push([m.name, sizeStr, gpuStr, ctxStr].filter(Boolean).join(" · "));
+    if (typeof m.gpu_percent === "number" && m.gpu_percent < 100) {
+      warnings.push(`${m.name} is partially offloaded to CPU (${m.gpu_percent}% GPU) — expect slower thinking.`);
+    }
+    if (m.context_length > 0 && compaction >= m.context_length) {
+      const rec = Math.max(2048, Math.floor((m.context_length * 0.7) / 1024) * 1024);
+      warnings.push(
+        `Auto-Compaction (${compaction.toLocaleString()}) ≥ loaded context (${m.context_length.toLocaleString()}) — set compaction to ~${rec.toLocaleString()} to avoid 400 errors.`
+      );
+    }
+  }
+  el.classList.remove("hidden");
+  el.innerHTML =
+    `<strong>Ollama Runtime:</strong> ${escapeHtml(summaries.join(" | "))}` +
+    (warnings.length
+      ? `<div style="color: var(--warn, #f59e0b); margin-top: 4px;">⚠ ${escapeHtml(warnings.join(" "))}</div>`
+      : "");
+}
+
 function openSettingsModal() {
   if (!state.settings) return;
   const sel = $("#profile-select");
@@ -1020,6 +1069,7 @@ function openSettingsModal() {
   $("#setting-send-shortcut").value = state.settings.send_shortcut || "shift_enter";
   $("#setting-compaction-threshold").value = state.settings.compaction_threshold || 16384;
   $("#setting-stall-timeout").value = state.settings.stall_timeout_seconds ?? 120;
+  $("#setting-prefill-timeout").value = state.settings.prefill_timeout_seconds ?? 300;
   $("#setting-auto-detect-loops").checked = state.settings.auto_detect_loops !== false;
   $("#setting-notify-complete").checked = state.settings.notify_on_complete !== false;
   $("#setting-notify-approval").checked = state.settings.notify_on_approval !== false;
@@ -1035,6 +1085,16 @@ function openSettingsModal() {
     : "No PIN set (open on your local network).";
   $("#discover-status").textContent = "";
   $("#discovered-models").classList.add("hidden");
+  renderOllamaRuntimeStatus([]);
+
+  const activeProf = state.settings.profiles.find((p) => p.id === sel.value);
+  if (activeProf && activeProf.provider === "openai" && activeProf.base_url) {
+    apiFetch(`/api/models/runtime?base_url=${encodeURIComponent(activeProf.base_url)}`)
+      .then((res) => {
+        if (res && res.supported) renderOllamaRuntimeStatus(res.loaded);
+      })
+      .catch(() => {});
+  }
 
   if (!Array.isArray(state.settings.mcp_servers)) {
     state.settings.mcp_servers = [];
@@ -1374,8 +1434,10 @@ function bindEvents() {
         $("#discover-status").textContent = `Not reachable: ${res.error || "check server URL"}`;
         chips.classList.add("hidden");
       }
+      renderOllamaRuntimeStatus(res.ollama_loaded || []);
     } catch (err) {
       $("#discover-status").textContent = err.message;
+      renderOllamaRuntimeStatus([]);
     }
   });
 
@@ -1426,12 +1488,17 @@ function bindEvents() {
       0,
       parseInt($("#setting-stall-timeout").value, 10) || 0
     );
+    const prefillVal = Math.max(
+      0,
+      parseInt($("#setting-prefill-timeout").value, 10) || 0
+    );
     const payload = {
       active_profile_id: $("#profile-select").value,
       profiles: state.settings.profiles,
       send_shortcut: $("#setting-send-shortcut").value,
       compaction_threshold: compactionVal,
       stall_timeout_seconds: stallVal,
+      prefill_timeout_seconds: prefillVal,
       auto_detect_loops: $("#setting-auto-detect-loops").checked,
       notify_on_complete: $("#setting-notify-complete").checked,
       notify_on_approval: $("#setting-notify-approval").checked,
