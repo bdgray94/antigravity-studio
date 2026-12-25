@@ -31,7 +31,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import storage
-from .agent_service import SDK_AVAILABLE, SDK_IMPORT_ERROR, AgentSessionManager
+from .agent_service import (
+    SDK_AVAILABLE,
+    SDK_IMPORT_ERROR,
+    AgentSessionManager,
+    TurnStalledError,
+)
 from .config import (
     UPLOADS_DIR,
     AppSettings,
@@ -193,6 +198,11 @@ class SettingsUpdateRequest(BaseModel):
     enable_git_tools: Optional[bool] = None
     mcp_servers: Optional[list[McpServerEntry]] = None
     send_shortcut: Optional[str] = None
+    stall_timeout_seconds: Optional[int] = None
+    auto_detect_loops: Optional[bool] = None
+    notify_on_complete: Optional[bool] = None
+    notify_on_approval: Optional[bool] = None
+    notify_sound: Optional[bool] = None
     system_instructions: Optional[str] = None
     access_pin: Optional[str] = None
     demo_mode: Optional[bool] = None
@@ -228,6 +238,16 @@ async def update_settings(
         settings.mcp_servers = req.mcp_servers
     if req.send_shortcut in ("enter", "shift_enter", "ctrl_enter"):
         settings.send_shortcut = req.send_shortcut  # type: ignore[assignment]
+    if req.stall_timeout_seconds is not None:
+        settings.stall_timeout_seconds = max(0, int(req.stall_timeout_seconds))
+    if req.auto_detect_loops is not None:
+        settings.auto_detect_loops = req.auto_detect_loops
+    if req.notify_on_complete is not None:
+        settings.notify_on_complete = req.notify_on_complete
+    if req.notify_on_approval is not None:
+        settings.notify_on_approval = req.notify_on_approval
+    if req.notify_sound is not None:
+        settings.notify_sound = req.notify_sound
     if req.system_instructions is not None:
         settings.system_instructions = req.system_instructions
     if req.access_pin is not None:
@@ -528,6 +548,14 @@ async def ws_session(
                 )
                 continue
 
+            if msg_type == "reset_runtime":
+                await agent_manager.cancel_turn(session_id)
+                await agent_manager.close_session(session_id)
+                await broadcast_session_event(
+                    session_id, {"type": "runtime_reset"}
+                )
+                continue
+
             if msg_type == "chat":
                 prompt = str(data.get("prompt", "")).strip()
                 attachments = data.get("attachments") or []
@@ -603,11 +631,25 @@ async def ws_session(
                             session_id,
                             {"type": "turn_cancelled", "cancelled": True},
                         )
+                    except TurnStalledError as exc:
+                        await broadcast_session_event(
+                            session_id,
+                            {
+                                "type": "turn_stalled",
+                                "reason": exc.reason,
+                                "error": str(exc),
+                                "last_prompt": p,
+                            },
+                        )
                     except Exception as exc:
                         err_msg = f"Agent error: {exc}"
                         await broadcast_session_event(
                             session_id,
-                            {"type": "turn_error", "error": err_msg},
+                            {
+                                "type": "turn_error",
+                                "error": err_msg,
+                                "last_prompt": p,
+                            },
                         )
 
                 asyncio.create_task(_run_turn_bg())

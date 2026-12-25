@@ -55,6 +55,11 @@ class AppSettings(BaseModel):
     enable_git_tools: bool = True
     mcp_servers: list[McpServerEntry] = Field(default_factory=list)
     send_shortcut: Literal["enter", "shift_enter", "ctrl_enter"] = "shift_enter"
+    stall_timeout_seconds: int = 120
+    auto_detect_loops: bool = True
+    notify_on_complete: bool = True
+    notify_on_approval: bool = True
+    notify_sound: bool = True
     system_instructions: str = (
         "You are a focused, pragmatic software engineering assistant working inside "
         "the user's local project workspace. Keep explanations clear and concise, inspect "

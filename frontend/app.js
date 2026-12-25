@@ -15,6 +15,8 @@ const state = {
   ws: null,
   isStreaming: false,
   streamDraft: null,
+  lastFailedPrompt: "",
+  swRegistration: null,
   openFilePath: null,
   openFileOriginal: "",
 };
@@ -172,8 +174,19 @@ async function bootstrap() {
   applyTheme(state.theme);
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+    navigator.serviceWorker
+      .register("/sw.js")
+      .then((reg) => {
+        state.swRegistration = reg;
+      })
+      .catch(() => {});
   }
+  updateNotificationBell();
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      document.title = "Antigravity Studio — Local Gemma 4 Workspace";
+    }
+  });
 
   try {
     state.health = await fetch("/api/health").then((r) => r.json());
@@ -213,6 +226,137 @@ function updateHeaderBadges() {
   const isDemo = Boolean(state.health.demo_mode);
   $("#demo-badge").classList.toggle("hidden", !isDemo);
   $("#status-dot").classList.toggle("demo", isDemo);
+}
+
+function updateNotificationBell() {
+  const btn = $("#btn-notifications");
+  if (!btn) return;
+  const granted = "Notification" in window && Notification.permission === "granted";
+  btn.classList.toggle("notify-on", granted);
+  btn.title = granted
+    ? "Notifications enabled (click to send a test alert)"
+    : "Enable desktop & Pixel notifications";
+}
+
+function playChime(kind = "done") {
+  if (state.settings && state.settings.notify_sound === false) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = kind === "urgent" ? [660, 880] : [523.25, 659.25];
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + i * 0.11);
+      gain.gain.setValueAtTime(0.001, now + i * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.08, now + i * 0.11 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.11 + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.11);
+      osc.stop(now + i * 0.11 + 0.24);
+    });
+  } catch {}
+}
+
+async function notifyUser(title, body, { urgent = false, always = false } = {}) {
+  if (!always && !document.hidden && !urgent) {
+    playChime("done");
+    return;
+  }
+  playChime(urgent ? "urgent" : "done");
+
+  if (document.hidden) {
+    document.title = `${urgent ? "● " : "✓ "}${title} — Antigravity Studio`;
+  }
+
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  const opts = {
+    body: String(body || "").slice(0, 140),
+    icon: "/static/icon.svg",
+    badge: "/static/icon.svg",
+    tag: urgent ? "ag-studio-approval" : "ag-studio-status",
+    renotify: true,
+  };
+  try {
+    if (state.swRegistration && state.swRegistration.showNotification) {
+      await state.swRegistration.showNotification(title, opts);
+    } else {
+      new Notification(title, opts);
+    }
+  } catch {}
+}
+
+async function requestOrTestNotifications() {
+  if (!("Notification" in window)) {
+    showToast("This browser does not support notifications. (On Pixel, use HTTPS via Tailscale Serve.)");
+    return;
+  }
+  if (Notification.permission === "denied") {
+    showToast("Notifications are blocked in your browser site settings.");
+    return;
+  }
+  if (Notification.permission !== "granted") {
+    const perm = await Notification.requestPermission();
+    updateNotificationBell();
+    if (perm !== "granted") {
+      showToast("Notification permission not granted.");
+      return;
+    }
+  }
+  updateNotificationBell();
+  await notifyUser("Antigravity Studio", "Notifications are active on this device!", {
+    always: true,
+  });
+  showToast("Test notification sent");
+}
+
+function showActivityBar(text, mode = "active", { showRetry = false } = {}) {
+  const bar = $("#activity-bar");
+  const dot = $("#activity-dot");
+  const label = $("#activity-text");
+  const retryBtn = $("#btn-retry-turn");
+  if (!bar) return;
+
+  bar.classList.remove("hidden", "slow", "stalled");
+  dot.classList.remove("active", "slow", "waiting", "stalled");
+
+  if (mode === "slow") bar.classList.add("slow");
+  if (mode === "stalled") bar.classList.add("stalled");
+  dot.classList.add(mode);
+  label.textContent = text;
+  retryBtn.classList.toggle("hidden", !showRetry);
+}
+
+function hideActivityBar() {
+  const bar = $("#activity-bar");
+  if (bar) bar.classList.add("hidden");
+}
+
+function formatHeartbeatText(ev) {
+  const phaseMap = {
+    connecting: "Starting agent session",
+    prefilling: "Processing prompt",
+    thinking: "Thinking",
+    tool_running: ev.detail ? `Running ${ev.detail}` : "Running tool",
+    writing: "Writing response",
+    waiting_approval: "Waiting for your approval",
+  };
+  const label = phaseMap[ev.phase] || "Working";
+  const elapsed = `${ev.elapsed_sec || 0}s`;
+  if (ev.phase === "waiting_approval") {
+    return `${label} · ${elapsed}`;
+  }
+  if (ev.state === "slow") {
+    const timeout = state.settings?.stall_timeout_seconds ?? 120;
+    const timeoutNote = timeout > 0 ? ` · auto-timeout at ${timeout}s` : "";
+    return `Slow / waiting on model — ${ev.idle_sec}s since last token${timeoutNote}`;
+  }
+  const chunks = ev.chunks ? ` · ${ev.chunks} chunks` : "";
+  return `${label}… · ${elapsed}${chunks}`;
 }
 
 function updateSendShortcutHint() {
@@ -400,6 +544,7 @@ function handleWsEvent(ev) {
     }
     case "turn_start": {
       state.isStreaming = true;
+      state.lastFailedPrompt = "";
       state.streamDraft = {
         role: "assistant",
         content: "",
@@ -408,7 +553,19 @@ function handleWsEvent(ev) {
         streaming: true,
       };
       updateStreamingButtons();
+      showActivityBar("Starting agent session…", "active");
       renderMessages();
+      break;
+    }
+    case "heartbeat": {
+      if (!state.isStreaming) break;
+      const mode =
+        ev.phase === "waiting_approval"
+          ? "waiting"
+          : ev.state === "slow"
+          ? "slow"
+          : "active";
+      showActivityBar(formatHeartbeatText(ev), mode);
       break;
     }
     case "thought_delta": {
@@ -420,6 +577,7 @@ function handleWsEvent(ev) {
     case "tool_call": {
       if (!state.streamDraft) return;
       state.streamDraft.tool_calls.push(ev.tool_call);
+      showActivityBar(`Running ${ev.tool_call?.name || "tool"}…`, "active");
       renderMessages();
       refreshFileTree();
       refreshGitView();
@@ -434,6 +592,12 @@ function handleWsEvent(ev) {
     case "approval_request": {
       state.pendingApprovals.push(ev);
       renderApprovals();
+      showActivityBar(`Approval needed: ${ev.tool_name}`, "waiting");
+      if (state.settings?.notify_on_approval !== false) {
+        const preview =
+          ev.args?.command || ev.args?.message || ev.tool_name || "Action requires approval";
+        notifyUser(`Approve ${ev.tool_name}?`, preview, { urgent: true });
+      }
       break;
     }
     case "approval_resolved": {
@@ -441,11 +605,18 @@ function handleWsEvent(ev) {
         (a) => a.approval_id !== ev.approval_id
       );
       renderApprovals();
+      if (state.isStreaming) {
+        showActivityBar(
+          ev.approved ? "Approved — continuing…" : "Denied — continuing…",
+          "active"
+        );
+      }
       break;
     }
     case "turn_complete": {
       state.isStreaming = false;
       state.streamDraft = null;
+      hideActivityBar();
       if (ev.message && !state.messages.some((m) => m.id === ev.message.id)) {
         state.messages.push(ev.message);
       }
@@ -454,10 +625,15 @@ function handleWsEvent(ev) {
       renderMessages();
       refreshFileTree();
       refreshGitView();
+      if (state.settings?.notify_on_complete !== false) {
+        const snippet = (ev.message?.content || "Response ready").replace(/[#*`]/g, "").trim();
+        notifyUser("Response Ready", snippet);
+      }
       break;
     }
     case "turn_cancelled": {
       state.isStreaming = false;
+      hideActivityBar();
       if (state.streamDraft && state.streamDraft.content) {
         state.messages.push({ ...state.streamDraft, streaming: false });
       }
@@ -465,6 +641,14 @@ function handleWsEvent(ev) {
       updateStreamingButtons();
       renderMessages();
       showToast("Generation stopped");
+      break;
+    }
+    case "runtime_reset": {
+      state.isStreaming = false;
+      state.streamDraft = null;
+      hideActivityBar();
+      updateStreamingButtons();
+      showToast("Agent runtime reset — ready for your next prompt");
       break;
     }
     case "compaction": {
@@ -476,9 +660,35 @@ function handleWsEvent(ev) {
       );
       break;
     }
+    case "turn_stalled": {
+      state.isStreaming = false;
+      state.streamDraft = null;
+      state.lastFailedPrompt = ev.last_prompt || "";
+      state.messages.push({
+        id: `stall-${Date.now()}`,
+        role: "assistant",
+        content: `**Watchdog stopped this turn (${ev.reason === "repetition_loop" ? "repetition loop" : "idle timeout"}):** ${ev.error}`,
+        thoughts: "",
+        tool_calls: [],
+      });
+      updateStreamingButtons();
+      renderMessages();
+      showActivityBar(
+        ev.reason === "repetition_loop"
+          ? "Stopped repetition loop & reset agent"
+          : "Turn timed out & agent was reset",
+        "stalled",
+        { showRetry: Boolean(state.lastFailedPrompt) }
+      );
+      if (state.settings?.notify_on_complete !== false) {
+        notifyUser("Agent Stalled & Reset", ev.error, { urgent: true });
+      }
+      break;
+    }
     case "turn_error": {
       state.isStreaming = false;
       state.streamDraft = null;
+      state.lastFailedPrompt = ev.last_prompt || "";
       state.messages.push({
         id: `err-${Date.now()}`,
         role: "assistant",
@@ -488,6 +698,12 @@ function handleWsEvent(ev) {
       });
       updateStreamingButtons();
       renderMessages();
+      showActivityBar("Agent error occurred", "stalled", {
+        showRetry: Boolean(state.lastFailedPrompt),
+      });
+      if (state.settings?.notify_on_complete !== false) {
+        notifyUser("Agent Error", ev.error, { urgent: true });
+      }
       break;
     }
   }
@@ -803,6 +1019,11 @@ function openSettingsModal() {
 
   $("#setting-send-shortcut").value = state.settings.send_shortcut || "shift_enter";
   $("#setting-compaction-threshold").value = state.settings.compaction_threshold || 16384;
+  $("#setting-stall-timeout").value = state.settings.stall_timeout_seconds ?? 120;
+  $("#setting-auto-detect-loops").checked = state.settings.auto_detect_loops !== false;
+  $("#setting-notify-complete").checked = state.settings.notify_on_complete !== false;
+  $("#setting-notify-approval").checked = state.settings.notify_on_approval !== false;
+  $("#setting-notify-sound").checked = state.settings.notify_sound !== false;
   $("#setting-lightweight").checked = Boolean(state.settings.lightweight_preset);
   $("#setting-git-tools").checked = state.settings.enable_git_tools !== false;
   $("#setting-auto-approve").checked = Boolean(state.settings.auto_approve_commands);
@@ -934,7 +1155,20 @@ function bindEvents() {
     }
   });
 
-  // Theme & Inspector toggles
+  // Theme, Notifications & Inspector toggles
+  $("#btn-notifications").addEventListener("click", requestOrTestNotifications);
+  $("#btn-test-notification").addEventListener("click", requestOrTestNotifications);
+  $("#btn-retry-turn").addEventListener("click", () => {
+    if (!state.lastFailedPrompt || state.isStreaming) return;
+    $("#prompt-input").value = state.lastFailedPrompt;
+    hideActivityBar();
+    sendPrompt();
+  });
+  $("#btn-reset-runtime").addEventListener("click", () => {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ type: "reset_runtime" }));
+    }
+  });
   $("#btn-toggle-theme").addEventListener("click", () =>
     applyTheme(state.theme === "dark" ? "light" : "dark")
   );
@@ -1188,11 +1422,20 @@ function bindEvents() {
       2048,
       parseInt($("#setting-compaction-threshold").value, 10) || 16384
     );
+    const stallVal = Math.max(
+      0,
+      parseInt($("#setting-stall-timeout").value, 10) || 0
+    );
     const payload = {
       active_profile_id: $("#profile-select").value,
       profiles: state.settings.profiles,
       send_shortcut: $("#setting-send-shortcut").value,
       compaction_threshold: compactionVal,
+      stall_timeout_seconds: stallVal,
+      auto_detect_loops: $("#setting-auto-detect-loops").checked,
+      notify_on_complete: $("#setting-notify-complete").checked,
+      notify_on_approval: $("#setting-notify-approval").checked,
+      notify_sound: $("#setting-notify-sound").checked,
       lightweight_preset: $("#setting-lightweight").checked,
       enable_git_tools: $("#setting-git-tools").checked,
       auto_approve_commands: $("#setting-auto-approve").checked,

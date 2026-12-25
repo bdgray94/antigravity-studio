@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +21,33 @@ from .config import (
 )
 
 from .git_tools import GIT_APPROVAL_TOOLS, make_workspace_git_tools
+
+# Detects degenerate repetition loops such as `<|channel|><|channel|>...` or `ôtsôtsôts...`
+_REPETITION_LOOP_RE = re.compile(r"(.{2,32}?)\1{11,}$", re.DOTALL)
+
+
+class TurnStalledError(RuntimeError):
+    """Raised when an agent turn times out or enters a degenerate repetition loop."""
+
+    def __init__(self, message: str, reason: str = "timeout", idle_sec: int = 0) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.idle_sec = idle_sec
+
+
+def _detect_repetition_loop(tail: str) -> Optional[str]:
+    """Return the repeating token/fragment if the tail is stuck in a loop."""
+    if len(tail) < 36:
+        return None
+    window = tail[-420:]
+    match = _REPETITION_LOOP_RE.search(window)
+    if not match:
+        return None
+    fragment = match.group(1)
+    # Ignore benign whitespace or markdown dividers like `---` / `===`
+    if not fragment.strip() or set(fragment.strip()) <= {"-", "=", "_", "*", ".", "#"}:
+        return None
+    return fragment
 
 # Check whether google-antigravity SDK is installed in this environment
 try:
@@ -377,6 +406,18 @@ class AgentSessionManager:
                 emit=emit,
             )
 
+        await emit(
+            {
+                "type": "heartbeat",
+                "phase": "connecting",
+                "detail": profile.model or profile.name,
+                "elapsed_sec": 0,
+                "idle_sec": 0,
+                "state": "active",
+                "chunks": 0,
+            }
+        )
+
         runtime = await self._get_or_create_runtime(
             session_id=session_id,
             workspace_path=workspace_path,
@@ -390,12 +431,17 @@ class AgentSessionManager:
                     runtime=runtime,
                     prompt=prompt,
                     attachments=attachments,
+                    settings=settings,
                     emit=emit,
                 )
             )
             runtime.current_task = task
             try:
                 return await task
+            except TurnStalledError:
+                # Reset the stuck SDK subprocess so the next retry starts fresh
+                await self.close_session(session_id)
+                raise
             finally:
                 runtime.current_task = None
 
@@ -404,6 +450,7 @@ class AgentSessionManager:
         runtime: ActiveSessionRuntime,
         prompt: str,
         attachments: list[dict[str, Any]],
+        settings: AppSettings,
         emit: EventCallback,
     ) -> dict[str, Any]:
         payload: Any = prompt
@@ -415,19 +462,48 @@ class AgentSessionManager:
                     parts.append(sdk_from_file(path))
             payload = parts
 
+        started_at = time.monotonic()
+        turn_state: dict[str, Any] = {
+            "phase": "prefilling",
+            "detail": "",
+            "last_activity": started_at,
+            "chunks": 0,
+            "loop_fragment": None,
+        }
+        stall_timeout = max(0, int(settings.stall_timeout_seconds or 0))
+        detect_loops = bool(settings.auto_detect_loops)
+
         response = await runtime.agent.chat(payload)
 
         text_chunks: list[str] = []
         thought_chunks: list[str] = []
         tool_calls_log: list[dict[str, Any]] = []
+        thought_tail = ""
+        text_tail = ""
+        stop_heartbeat = asyncio.Event()
+        stalled_exc: list[TurnStalledError] = []
 
         async def stream_thoughts() -> None:
+            nonlocal thought_tail
             if not hasattr(response, "thoughts"):
                 return
             async for thought in response.thoughts:
                 if thought:
                     thought_chunks.append(thought)
+                    thought_tail = (thought_tail + thought)[-500:]
+                    turn_state["phase"] = "thinking"
+                    turn_state["last_activity"] = time.monotonic()
+                    turn_state["chunks"] += 1
                     await emit({"type": "thought_delta", "delta": thought})
+                    if detect_loops:
+                        frag = _detect_repetition_loop(thought_tail)
+                        if frag:
+                            turn_state["loop_fragment"] = frag
+                            raise TurnStalledError(
+                                f"Detected a model repetition loop ({frag!r}) in thoughts. "
+                                "Stopped automatically and reset the agent session — click Retry to try again.",
+                                reason="repetition_loop",
+                            )
 
         async def stream_tools() -> None:
             if not hasattr(response, "tool_calls"):
@@ -436,22 +512,107 @@ class AgentSessionManager:
                 raw_args = getattr(call, "args", {})
                 if not isinstance(raw_args, dict):
                     raw_args = {"input": str(raw_args)}
+                tool_name = getattr(call, "name", "tool")
                 entry = {
                     "id": getattr(call, "id", uuid.uuid4().hex[:8]),
-                    "name": getattr(call, "name", "tool"),
+                    "name": tool_name,
                     "args": raw_args,
                     "status": "completed",
                 }
                 tool_calls_log.append(entry)
+                turn_state["phase"] = "tool_running"
+                turn_state["detail"] = tool_name
+                turn_state["last_activity"] = time.monotonic()
                 await emit({"type": "tool_call", "tool_call": entry})
 
         async def stream_text() -> None:
+            nonlocal text_tail
             async for token in response:
                 if token:
                     text_chunks.append(token)
+                    text_tail = (text_tail + token)[-500:]
+                    turn_state["phase"] = "writing"
+                    turn_state["last_activity"] = time.monotonic()
+                    turn_state["chunks"] += 1
                     await emit({"type": "text_delta", "delta": token})
+                    if detect_loops:
+                        frag = _detect_repetition_loop(text_tail)
+                        if frag:
+                            turn_state["loop_fragment"] = frag
+                            raise TurnStalledError(
+                                f"Detected a model repetition loop ({frag!r}). "
+                                "Stopped automatically and reset the agent session — click Retry to try again.",
+                                reason="repetition_loop",
+                            )
 
-        await asyncio.gather(stream_thoughts(), stream_tools(), stream_text())
+        stream_tasks = [
+            asyncio.create_task(stream_thoughts()),
+            asyncio.create_task(stream_tools()),
+            asyncio.create_task(stream_text()),
+        ]
+
+        async def heartbeat_watchdog() -> None:
+            while not stop_heartbeat.is_set():
+                await asyncio.sleep(1.5)
+                if stop_heartbeat.is_set():
+                    break
+                now = time.monotonic()
+                elapsed = int(now - started_at)
+                waiting_approval = bool(
+                    self.list_pending_approvals(runtime.session_id)
+                )
+                if waiting_approval:
+                    turn_state["last_activity"] = now
+                    phase = "waiting_approval"
+                    idle = 0
+                    health_state = "waiting"
+                else:
+                    phase = turn_state["phase"]
+                    idle = int(now - turn_state["last_activity"])
+                    health_state = "slow" if idle >= 25 else "active"
+
+                await emit(
+                    {
+                        "type": "heartbeat",
+                        "phase": phase,
+                        "detail": turn_state["detail"],
+                        "elapsed_sec": elapsed,
+                        "idle_sec": idle,
+                        "state": health_state,
+                        "chunks": turn_state["chunks"],
+                    }
+                )
+
+                if stall_timeout > 0 and not waiting_approval and idle >= stall_timeout:
+                    stalled_exc.append(
+                        TurnStalledError(
+                            f"Agent produced no activity for {idle}s (timeout: {stall_timeout}s). "
+                            "Cancelled automatically and reset the runtime — click Retry to try again.",
+                            reason="timeout",
+                            idle_sec=idle,
+                        )
+                    )
+                    for t in stream_tasks:
+                        t.cancel()
+                    break
+
+        watchdog_task = asyncio.create_task(heartbeat_watchdog())
+        try:
+            await asyncio.gather(*stream_tasks)
+        except TurnStalledError:
+            for t in stream_tasks:
+                t.cancel()
+            raise
+        except asyncio.CancelledError:
+            if stalled_exc:
+                raise stalled_exc[0] from None
+            for t in stream_tasks:
+                t.cancel()
+            raise
+        finally:
+            stop_heartbeat.set()
+            watchdog_task.cancel()
+            await asyncio.gather(watchdog_task, *stream_tasks, return_exceptions=True)
 
         usage: dict[str, Any] = {}
         meta = getattr(response, "usage_metadata", None)

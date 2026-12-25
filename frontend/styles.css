@@ -796,6 +796,88 @@ code {
   font-family: var(--font-mono);
 }
 
+/* ---------- Live Activity / Watchdog Bar ---------- */
+
+.activity-bar {
+  padding: 7px 18px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+.activity-bar.slow {
+  background: var(--warn-soft);
+}
+
+.activity-bar.stalled {
+  background: var(--danger-soft);
+}
+
+.activity-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+.activity-text {
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.activity-bar.slow .activity-text {
+  color: var(--warn);
+  font-weight: 500;
+}
+
+.activity-bar.stalled .activity-text {
+  color: var(--danger);
+  font-weight: 500;
+}
+
+.activity-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.activity-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--success);
+  animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+.activity-dot.slow,
+.activity-dot.waiting {
+  background: var(--warn);
+}
+
+.activity-dot.stalled {
+  background: var(--danger);
+  animation: none;
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.82); }
+}
+
+.icon-btn.notify-on {
+  color: var(--accent);
+}
+
 /* ---------- Composer ---------- */
 
 .composer-wrap {
