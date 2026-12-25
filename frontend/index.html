@@ -138,7 +138,7 @@
         </form>
         <div class="composer-hint">
           <span>Workspace-scoped via Google Antigravity SDK</span>
-          <span class="desktop-only">Enter to send · Shift+Enter for newline</span>
+          <span id="composer-shortcut-hint" class="desktop-only">Shift+Enter to send · Enter for newline</span>
         </div>
       </footer>
     </main>
@@ -281,16 +281,34 @@
           <div id="discovered-models" class="chip-list hidden"></div>
         </section>
 
-        <!-- Agent Safety & Policies -->
+        <!-- Agent Safety, Compaction & Tools -->
         <section class="stack-sm">
-          <span class="section-label">Antigravity SDK Policies &amp; Behavior</span>
+          <span class="section-label">Antigravity SDK Policies, Compaction &amp; Tools</span>
+          <div class="profile-grid">
+            <div class="field">
+              <label for="setting-send-shortcut">Send Message Shortcut</label>
+              <select id="setting-send-shortcut" class="input">
+                <option value="shift_enter">Shift + Enter to send (Enter = newline)</option>
+                <option value="ctrl_enter">Ctrl / ⌘ + Enter to send (Enter = newline)</option>
+                <option value="enter">Enter to send (Shift + Enter = newline)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="setting-compaction-threshold">Auto-Compaction Threshold (tokens)</label>
+              <input id="setting-compaction-threshold" class="input mono" type="number" min="2048" max="262144" step="1024" value="16384" />
+            </div>
+          </div>
           <label class="checkbox-row">
             <input id="setting-lightweight" type="checkbox" />
             <span>Enable <code>.lightweight()</code> preset (recommended for Gemma 4 12B local context)</span>
           </label>
           <label class="checkbox-row">
+            <input id="setting-git-tools" type="checkbox" />
+            <span>Enable built-in Git &amp; GitHub tools (<code>git_status</code>, <code>git_diff</code>, <code>git_commit</code>, <code>git_push</code>, <code>gh_create_pr</code>)</span>
+          </label>
+          <label class="checkbox-row">
             <input id="setting-auto-approve" type="checkbox" />
-            <span>Auto-approve <code>run_command</code> inside active workspace (off = prompt on desktop &amp; Pixel)</span>
+            <span>Auto-approve <code>run_command</code>, Git commit/push, and MCP tools (off = prompt on desktop &amp; Pixel)</span>
           </label>
           <label class="checkbox-row">
             <input id="setting-demo-mode" type="checkbox" />
@@ -299,6 +317,25 @@
           <div class="field">
             <label for="setting-system-instructions">System Instructions</label>
             <textarea id="setting-system-instructions" class="input" rows="3"></textarea>
+          </div>
+        </section>
+
+        <!-- MCP Servers -->
+        <section class="stack-sm">
+          <div class="section-header" style="padding: 0">
+            <span class="section-label">MCP Servers (Stdio)</span>
+          </div>
+          <div id="mcp-server-list" class="stack-sm"></div>
+          <div class="mcp-add-box stack-sm">
+            <div class="profile-grid">
+              <input id="mcp-new-name" class="input mono" type="text" placeholder="Name (e.g. github)" />
+              <input id="mcp-new-command" class="input mono" type="text" placeholder="Command (e.g. npx)" />
+            </div>
+            <input id="mcp-new-args" class="input mono" type="text" placeholder="Args (space-separated, e.g. -y @modelcontextprotocol/server-github)" />
+            <div class="discover-row">
+              <input id="mcp-new-env" class="input mono" type="text" placeholder="Optional env (e.g. GITHUB_TOKEN=ghp_...)" style="flex: 1" />
+              <button id="btn-add-mcp" type="button" class="btn btn-secondary btn-sm">Add MCP</button>
+            </div>
           </div>
         </section>
 

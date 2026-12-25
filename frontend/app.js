@@ -215,6 +215,22 @@ function updateHeaderBadges() {
   $("#status-dot").classList.toggle("demo", isDemo);
 }
 
+function updateSendShortcutHint() {
+  const mode = state.settings?.send_shortcut || "shift_enter";
+  const hintEl = $("#composer-shortcut-hint");
+  const sendBtn = $("#btn-send");
+  if (mode === "enter") {
+    if (hintEl) hintEl.textContent = "Enter to send · Shift+Enter for newline";
+    if (sendBtn) sendBtn.title = "Send (Enter)";
+  } else if (mode === "ctrl_enter") {
+    if (hintEl) hintEl.textContent = "Ctrl/⌘+Enter to send · Enter for newline";
+    if (sendBtn) sendBtn.title = "Send (Ctrl/⌘+Enter)";
+  } else {
+    if (hintEl) hintEl.textContent = "Shift+Enter to send · Enter for newline";
+    if (sendBtn) sendBtn.title = "Send (Shift+Enter)";
+  }
+}
+
 async function loadAllData() {
   const [settings, projects] = await Promise.all([
     apiFetch("/api/settings"),
@@ -222,6 +238,7 @@ async function loadAllData() {
   ]);
   state.settings = settings;
   state.projects = projects;
+  updateSendShortcutHint();
   renderProjects();
 
   if (projects.length > 0) {
@@ -448,6 +465,15 @@ function handleWsEvent(ev) {
       updateStreamingButtons();
       renderMessages();
       showToast("Generation stopped");
+      break;
+    }
+    case "compaction": {
+      const thresh = ev.threshold ? Number(ev.threshold).toLocaleString() : "";
+      showToast(
+        thresh
+          ? `Context auto-compacted (${thresh} tok ceiling)`
+          : "Context auto-compacted"
+      );
       break;
     }
     case "turn_error": {
@@ -775,7 +801,10 @@ function openSettingsModal() {
   sel.value = state.settings.active_profile_id;
   populateProfileFields(sel.value);
 
+  $("#setting-send-shortcut").value = state.settings.send_shortcut || "shift_enter";
+  $("#setting-compaction-threshold").value = state.settings.compaction_threshold || 16384;
   $("#setting-lightweight").checked = Boolean(state.settings.lightweight_preset);
+  $("#setting-git-tools").checked = state.settings.enable_git_tools !== false;
   $("#setting-auto-approve").checked = Boolean(state.settings.auto_approve_commands);
   $("#setting-demo-mode").checked = Boolean(state.settings.demo_mode);
   $("#setting-system-instructions").value = state.settings.system_instructions || "";
@@ -786,7 +815,46 @@ function openSettingsModal() {
   $("#discover-status").textContent = "";
   $("#discovered-models").classList.add("hidden");
 
+  if (!Array.isArray(state.settings.mcp_servers)) {
+    state.settings.mcp_servers = [];
+  }
+  renderMcpServers();
+
   $("#settings-modal").classList.remove("hidden");
+}
+
+function renderMcpServers() {
+  const list = $("#mcp-server-list");
+  if (!list) return;
+  list.innerHTML = "";
+  const servers = state.settings.mcp_servers || [];
+  if (!servers.length) {
+    list.innerHTML = `<p class="muted small-text" style="margin:0">No MCP servers configured. Add a stdio server below if needed.</p>`;
+    return;
+  }
+  servers.forEach((srv, idx) => {
+    const row = document.createElement("div");
+    row.className = "mcp-item";
+    const cmdLine = [srv.command, ...(srv.args || [])].join(" ");
+    row.innerHTML = `
+      <label class="mcp-item-info">
+        <input type="checkbox" ${srv.enabled ? "checked" : ""} />
+        <div style="min-width:0">
+          <div style="font-weight:500;font-size:13px">${escapeHtml(srv.name)}</div>
+          <div class="mcp-item-cmd" title="${escapeHtml(cmdLine)}">${escapeHtml(cmdLine)}</div>
+        </div>
+      </label>
+      <button type="button" class="icon-btn" title="Remove MCP server" aria-label="Remove">✕</button>
+    `;
+    row.querySelector("input").addEventListener("change", (e) => {
+      srv.enabled = e.target.checked;
+    });
+    row.querySelector("button").addEventListener("click", () => {
+      state.settings.mcp_servers.splice(idx, 1);
+      renderMcpServers();
+    });
+    list.appendChild(row);
+  });
 }
 
 function populateProfileFields(profileId) {
@@ -944,7 +1012,13 @@ function bindEvents() {
     promptInput.style.height = `${Math.min(promptInput.scrollHeight, 180)}px`;
   });
   promptInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key !== "Enter") return;
+    const mode = state.settings?.send_shortcut || "shift_enter";
+    const shouldSend =
+      (mode === "enter" && !e.shiftKey) ||
+      (mode === "shift_enter" && e.shiftKey) ||
+      (mode === "ctrl_enter" && (e.ctrlKey || e.metaKey));
+    if (shouldSend) {
       e.preventDefault();
       sendPrompt();
     }
@@ -1071,14 +1145,59 @@ function bindEvents() {
     }
   });
 
+  $("#btn-add-mcp").addEventListener("click", () => {
+    const name = $("#mcp-new-name").value.trim();
+    const command = $("#mcp-new-command").value.trim();
+    const argsRaw = $("#mcp-new-args").value.trim();
+    const envRaw = $("#mcp-new-env").value.trim();
+    if (!name || !command) {
+      showToast("Enter both an MCP server name and command.");
+      return;
+    }
+    const args = argsRaw ? argsRaw.split(/\s+/) : [];
+    const env = {};
+    if (envRaw) {
+      for (const pair of envRaw.split(/\s+/)) {
+        const eq = pair.indexOf("=");
+        if (eq > 0) {
+          env[pair.slice(0, eq)] = pair.slice(eq + 1);
+        }
+      }
+    }
+    if (!Array.isArray(state.settings.mcp_servers)) {
+      state.settings.mcp_servers = [];
+    }
+    state.settings.mcp_servers.push({
+      id: `mcp-${Date.now()}`,
+      name,
+      enabled: true,
+      command,
+      args,
+      env,
+    });
+    $("#mcp-new-name").value = "";
+    $("#mcp-new-command").value = "";
+    $("#mcp-new-args").value = "";
+    $("#mcp-new-env").value = "";
+    renderMcpServers();
+  });
+
   $("#btn-save-settings").addEventListener("click", async () => {
     syncCurrentProfileEdits();
+    const compactionVal = Math.max(
+      2048,
+      parseInt($("#setting-compaction-threshold").value, 10) || 16384
+    );
     const payload = {
       active_profile_id: $("#profile-select").value,
       profiles: state.settings.profiles,
+      send_shortcut: $("#setting-send-shortcut").value,
+      compaction_threshold: compactionVal,
       lightweight_preset: $("#setting-lightweight").checked,
+      enable_git_tools: $("#setting-git-tools").checked,
       auto_approve_commands: $("#setting-auto-approve").checked,
       demo_mode: $("#setting-demo-mode").checked,
+      mcp_servers: state.settings.mcp_servers || [],
       system_instructions: $("#setting-system-instructions").value,
     };
     const newPin = $("#setting-pin").value.trim();
@@ -1096,6 +1215,7 @@ function bindEvents() {
       }
       state.health = await fetch("/api/health").then((r) => r.json());
       updateHeaderBadges();
+      updateSendShortcutHint();
       $("#settings-modal").classList.add("hidden");
       showToast("Settings saved");
     } catch (err) {

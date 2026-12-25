@@ -33,6 +33,17 @@ class ModelProfile(BaseModel):
     notes: str = ""
 
 
+class McpServerEntry(BaseModel):
+    """A user-configured stdio MCP server."""
+
+    id: str
+    name: str
+    enabled: bool = True
+    command: str
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+
+
 class AppSettings(BaseModel):
     """Top-level persistent settings for Antigravity Studio."""
 
@@ -40,6 +51,10 @@ class AppSettings(BaseModel):
     profiles: list[ModelProfile] = Field(default_factory=list)
     auto_approve_commands: bool = False
     lightweight_preset: bool = True
+    compaction_threshold: int = 16384
+    enable_git_tools: bool = True
+    mcp_servers: list[McpServerEntry] = Field(default_factory=list)
+    send_shortcut: Literal["enter", "shift_enter", "ctrl_enter"] = "shift_enter"
     system_instructions: str = (
         "You are a focused, pragmatic software engineering assistant working inside "
         "the user's local project workspace. Keep explanations clear and concise, inspect "

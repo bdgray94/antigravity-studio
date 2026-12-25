@@ -18,15 +18,20 @@ from .config import (
     get_active_profile,
 )
 
+from .git_tools import GIT_APPROVAL_TOOLS, make_workspace_git_tools
+
 # Check whether google-antigravity SDK is installed in this environment
 try:
     from google.antigravity import (
         Agent,
+        CompactionConfig,
         LiteRTAgentConfig,
         LocalOpenAIAgentConfig,
+        hooks as sdk_hooks,
         policy,
     )
     from google.antigravity.types import (
+        McpStdioServer,
         SessionContinuationMode,
         from_file as sdk_from_file,
     )
@@ -35,9 +40,12 @@ try:
     SDK_IMPORT_ERROR = ""
 except Exception as exc:  # pragma: no cover - depends on local install
     Agent = None  # type: ignore[assignment]
+    CompactionConfig = None  # type: ignore[assignment]
     LiteRTAgentConfig = None  # type: ignore[assignment]
     LocalOpenAIAgentConfig = None  # type: ignore[assignment]
+    sdk_hooks = None  # type: ignore[assignment]
     policy = None  # type: ignore[assignment]
+    McpStdioServer = None  # type: ignore[assignment]
     SessionContinuationMode = None  # type: ignore[assignment]
     sdk_from_file = None  # type: ignore[assignment]
     SDK_AVAILABLE = False
@@ -142,6 +150,9 @@ class AgentSessionManager:
                 "litert_backend": profile.litert_backend,
                 "auto_approve": settings.auto_approve_commands,
                 "lightweight": settings.lightweight_preset,
+                "compaction_threshold": settings.compaction_threshold,
+                "enable_git_tools": settings.enable_git_tools,
+                "mcp_servers": [s.model_dump() for s in settings.mcp_servers],
                 "system_instructions": settings.system_instructions,
             },
             sort_keys=True,
@@ -213,14 +224,43 @@ class AgentSessionManager:
         workspace = os.path.abspath(os.path.expanduser(workspace_path))
         os.makedirs(workspace, exist_ok=True)
 
+        # Build custom workspace Git/GitHub tools when enabled
+        custom_tools = (
+            make_workspace_git_tools(workspace) if settings.enable_git_tools else []
+        )
+
+        # Build configured stdio MCP servers
+        mcp_configs: list[Any] = []
+        if McpStdioServer is not None:
+            for srv in settings.mcp_servers:
+                if not srv.enabled or not srv.command.strip():
+                    continue
+                mcp_kwargs: dict[str, Any] = {
+                    "name": srv.name.strip() or srv.id,
+                    "command": srv.command.strip(),
+                    "args": list(srv.args),
+                }
+                if srv.env:
+                    mcp_kwargs["env"] = dict(srv.env)
+                mcp_configs.append(McpStdioServer(**mcp_kwargs))
+
+        # Safety policies: workspace containment + approval gates for shell, Git push/commit, and MCP
         if settings.auto_approve_commands:
-            policies = [policy.allow_all(), *policy.workspace_only([workspace])]
+            policies: list[Any] = [
+                policy.allow_all(),
+                *policy.workspace_only([workspace]),
+            ]
         else:
             handler = self._make_approval_handler(session_id)
             policies = [
                 policy.confirm_run_command(handler=handler),
                 *policy.workspace_only([workspace]),
             ]
+            if settings.enable_git_tools:
+                for git_tool_name in GIT_APPROVAL_TOOLS:
+                    policies.append(policy.ask_user(git_tool_name, handler=handler))
+            for mcp_srv in mcp_configs:
+                policies.append(policy.ask_user(mcp_srv, handler=handler))
 
         sdk_conversation_id = (
             session_id
@@ -234,10 +274,33 @@ class AgentSessionManager:
             "save_dir": str(TRAJECTORIES_DIR),
             "conversation_id": sdk_conversation_id,
         }
+        if custom_tools:
+            common_kwargs["tools"] = custom_tools
+        if mcp_configs:
+            common_kwargs["mcp_servers"] = mcp_configs
         if SessionContinuationMode is not None:
             common_kwargs["session_continuation_mode"] = (
                 SessionContinuationMode.CREATE_OR_RESUME
             )
+
+        # Configure automatic context compaction threshold
+        threshold = max(2048, int(settings.compaction_threshold or 16384))
+        if CompactionConfig is not None:
+            common_kwargs["compaction_config"] = CompactionConfig(
+                token_threshold=threshold
+            )
+
+        # Notify UI when automatic context compaction fires
+        if sdk_hooks is not None and hasattr(sdk_hooks, "on_compaction"):
+            @sdk_hooks.on_compaction
+            async def _notify_compaction(*_args: Any, **_kwargs: Any) -> None:
+                await self._emit(
+                    session_id,
+                    {"type": "compaction", "threshold": threshold},
+                )
+
+            common_kwargs["hooks"] = [_notify_compaction]
+
         if settings.system_instructions.strip():
             common_kwargs["system_instructions"] = settings.system_instructions.strip()
 

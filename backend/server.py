@@ -35,6 +35,7 @@ from .agent_service import SDK_AVAILABLE, SDK_IMPORT_ERROR, AgentSessionManager
 from .config import (
     UPLOADS_DIR,
     AppSettings,
+    McpServerEntry,
     ModelProfile,
     ensure_app_dirs,
     get_active_profile,
@@ -188,6 +189,10 @@ class SettingsUpdateRequest(BaseModel):
     profiles: Optional[list[ModelProfile]] = None
     auto_approve_commands: Optional[bool] = None
     lightweight_preset: Optional[bool] = None
+    compaction_threshold: Optional[int] = None
+    enable_git_tools: Optional[bool] = None
+    mcp_servers: Optional[list[McpServerEntry]] = None
+    send_shortcut: Optional[str] = None
     system_instructions: Optional[str] = None
     access_pin: Optional[str] = None
     demo_mode: Optional[bool] = None
@@ -215,6 +220,14 @@ async def update_settings(
         settings.auto_approve_commands = req.auto_approve_commands
     if req.lightweight_preset is not None:
         settings.lightweight_preset = req.lightweight_preset
+    if req.compaction_threshold is not None:
+        settings.compaction_threshold = max(2048, int(req.compaction_threshold))
+    if req.enable_git_tools is not None:
+        settings.enable_git_tools = req.enable_git_tools
+    if req.mcp_servers is not None:
+        settings.mcp_servers = req.mcp_servers
+    if req.send_shortcut in ("enter", "shift_enter", "ctrl_enter"):
+        settings.send_shortcut = req.send_shortcut  # type: ignore[assignment]
     if req.system_instructions is not None:
         settings.system_instructions = req.system_instructions
     if req.access_pin is not None:
