@@ -1,5 +1,5 @@
 param(
-    [int]$Port = 8765,
+    [int]$Port = 0,
     [switch]$Demo
 )
 
@@ -9,6 +9,19 @@ $env:ANTIGRAVITY_STUDIO_SUPERVISED = "1"
 try {
     while ($true) {
         Set-Location $PSScriptRoot
+
+        $effectivePort = $Port
+        if ($effectivePort -le 0) {
+            $envPort = $env:ANTIGRAVITY_STUDIO_PORT
+            if (-not $envPort) {
+                $envPort = [System.Environment]::GetEnvironmentVariable("ANTIGRAVITY_STUDIO_PORT", "User")
+            }
+            if ($envPort -and ($envPort -match '^\d+$')) {
+                $effectivePort = [int]$envPort
+            } else {
+                $effectivePort = 8765
+            }
+        }
 
         $oldHead = ""
         $newHead = ""
@@ -61,7 +74,7 @@ try {
         Write-Host "  ollama pull gemma4:12b" -ForegroundColor Gray
         Write-Host ""
 
-        $argsList = @("main.py", "--port", "$Port")
+        $argsList = @("main.py", "--port", "$effectivePort")
         if ($Demo) { $argsList += "--demo" }
 
         & $venvPython @argsList
