@@ -26,6 +26,8 @@ const state = {
   termRunning: false,
   termHistory: [],
   termHistoryIdx: -1,
+  termEscCarry: "",
+  termPendingCR: false,
   rebootInProgress: false,
 };
 
@@ -1394,11 +1396,84 @@ async function triggerUpdateAndReboot() {
 
 /* ---------- Host Terminal ---------- */
 
-function appendTerminalOutput(text) {
+function _sanitizeTerminalChunk(raw) {
+  let chunk = state.termEscCarry + String(raw || "");
+  state.termEscCarry = "";
+
+  // Hold back any incomplete trailing ANSI escape sequence across WebSocket chunks
+  const incomplete = chunk.match(/\x1b(?:\[[0-?]*[ -/]*|\][^\x07\x1b]*\x1b?|[PX^_][^\x1b]*\x1b?)?$/);
+  if (incomplete) {
+    state.termEscCarry = incomplete[0];
+    chunk = chunk.slice(0, -incomplete[0].length);
+  }
+
+  // Normalize CRLF first, then translate line-rewrite CSI codes and strip all other ANSI escapes
+  return chunk
+    .replace(/\r\n/g, "\n")
+    .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b[PX^_][\s\S]*?\x1b\\/g, "")
+    .replace(/\x1b\[(?:1?G|2K)/g, "\r")
+    .replace(/\x1b\[0?K/g, "\x01")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    .replace(/[\x00\x07]/g, "");
+}
+
+function appendTerminalOutput(text, { raw = false } = {}) {
   const out = $("#terminal-output");
   if (!out) return;
-  const combined = out.textContent + text;
-  out.textContent = combined.length > 120000 ? combined.slice(-100000) : combined;
+
+  const cleaned = raw ? String(text || "") : _sanitizeTerminalChunk(text);
+  if (!cleaned) return;
+
+  let buf = out.textContent;
+  let pendingCR = state.termPendingCR;
+
+  const clearCurrentLine = () => {
+    const lastNl = buf.lastIndexOf("\n");
+    buf = lastNl === -1 ? "" : buf.slice(0, lastNl + 1);
+  };
+
+  let segmentStart = 0;
+  const flushSegment = (end) => {
+    if (end <= segmentStart) return;
+    if (pendingCR) {
+      clearCurrentLine();
+      pendingCR = false;
+    }
+    buf += cleaned.slice(segmentStart, end);
+  };
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === "\r") {
+      flushSegment(i);
+      pendingCR = true;
+      segmentStart = i + 1;
+    } else if (ch === "\n") {
+      flushSegment(i);
+      pendingCR = false;
+      buf += "\n";
+      segmentStart = i + 1;
+    } else if (ch === "\x01") {
+      // Clear-to-EOL after CR/cursor-to-col-1 wipes an active spinner line
+      flushSegment(i);
+      if (pendingCR) {
+        clearCurrentLine();
+      }
+      segmentStart = i + 1;
+    } else if (ch === "\b") {
+      flushSegment(i);
+      if (buf.length > 0 && buf[buf.length - 1] !== "\n") {
+        buf = buf.slice(0, -1);
+      }
+      segmentStart = i + 1;
+    }
+  }
+  flushSegment(cleaned.length);
+
+  state.termPendingCR = pendingCR;
+  out.textContent = buf.length > 120000 ? buf.slice(-100000) : buf;
   out.scrollTop = out.scrollHeight;
 }
 
@@ -1428,7 +1503,8 @@ function ensureTerminalConnected() {
       $("#terminal-cwd").title = state.termCwd || "";
       if (!$("#terminal-output").textContent) {
         appendTerminalOutput(
-          `Connected to ${msg.hostname || "host"} (${msg.platform || "OS"}) — ${state.termCwd}\n`
+          `Connected to ${msg.hostname || "host"} (${msg.platform || "OS"}) — ${state.termCwd}\n`,
+          { raw: true }
         );
       }
     } else if (msg.type === "cwd") {
@@ -1436,10 +1512,14 @@ function ensureTerminalConnected() {
       $("#terminal-cwd").textContent = state.termCwd || "~";
       $("#terminal-cwd").title = state.termCwd || "";
     } else if (msg.type === "started") {
+      state.termEscCarry = "";
+      state.termPendingCR = false;
       setTerminalRunning(true);
     } else if (msg.type === "output") {
       appendTerminalOutput(msg.data || "");
     } else if (msg.type === "done") {
+      state.termEscCarry = "";
+      state.termPendingCR = false;
       setTerminalRunning(false);
       if (msg.cwd) {
         state.termCwd = msg.cwd;
@@ -1447,7 +1527,7 @@ function ensureTerminalConnected() {
         $("#terminal-cwd").title = state.termCwd;
       }
       if (typeof msg.exit_code === "number" && msg.exit_code !== 0) {
-        appendTerminalOutput(`[exit ${msg.exit_code}]\n`);
+        appendTerminalOutput(`[exit ${msg.exit_code}]\n`, { raw: true });
       }
     }
   };
@@ -1477,7 +1557,7 @@ function runTerminalCommand(rawCmd) {
     if (state.termHistory.length > 60) state.termHistory.shift();
   }
   state.termHistoryIdx = state.termHistory.length;
-  appendTerminalOutput(`\n$ ${cmd}\n`);
+  appendTerminalOutput(`\n$ ${cmd}\n`, { raw: true });
   state.termWs.send(JSON.stringify({ type: "run", command: cmd }));
 }
 
@@ -1882,6 +1962,8 @@ function bindEvents() {
     }
   });
   $("#btn-term-clear").addEventListener("click", () => {
+    state.termEscCarry = "";
+    state.termPendingCR = false;
     $("#terminal-output").textContent = "";
   });
   $("#btn-term-cwd-home").addEventListener("click", () => {
