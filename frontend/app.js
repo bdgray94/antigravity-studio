@@ -1037,9 +1037,14 @@ function renderOllamaRuntimeStatus(loaded) {
     el.textContent = "";
     return;
   }
-  const compaction = parseInt($("#setting-compaction-threshold")?.value, 10) || state.settings?.compaction_threshold || 16384;
+  const compaction = parseInt($("#setting-compaction-threshold")?.value, 10) || state.settings?.compaction_threshold || 28000;
   const summaries = [];
   const warnings = [];
+  if (compaction < 20000) {
+    warnings.push(
+      `Auto-Compaction (${compaction.toLocaleString()}) may be below the SDK's base prompt + tools (~16k tokens) — set to 26,000–28,000 with OLLAMA_CONTEXT_LENGTH=32768.`
+    );
+  }
   for (const m of loaded) {
     const gpuStr = typeof m.gpu_percent === "number" ? `${m.gpu_percent}% GPU` : "GPU info n/a";
     const ctxStr = m.context_length ? `${m.context_length.toLocaleString()} ctx` : "";
@@ -1048,10 +1053,14 @@ function renderOllamaRuntimeStatus(loaded) {
     if (typeof m.gpu_percent === "number" && m.gpu_percent < 100) {
       warnings.push(`${m.name} is partially offloaded to CPU (${m.gpu_percent}% GPU) — expect slower thinking.`);
     }
-    if (m.context_length > 0 && compaction >= m.context_length) {
-      const rec = Math.max(2048, Math.floor((m.context_length * 0.7) / 1024) * 1024);
+    if (m.context_length > 0 && m.context_length < 24576) {
       warnings.push(
-        `Auto-Compaction (${compaction.toLocaleString()}) ≥ loaded context (${m.context_length.toLocaleString()}) — set compaction to ~${rec.toLocaleString()} to avoid 400 errors.`
+        `Loaded context (${m.context_length.toLocaleString()}) is tight for SDK tool schemas — set OLLAMA_CONTEXT_LENGTH=32768 and restart Ollama.`
+      );
+    } else if (m.context_length > 0 && compaction >= m.context_length) {
+      const rec = Math.max(20480, Math.floor((m.context_length * 0.8) / 1024) * 1024);
+      warnings.push(
+        `Auto-Compaction (${compaction.toLocaleString()}) ≥ loaded context (${m.context_length.toLocaleString()}) — set compaction to ~${rec.toLocaleString()} to avoid context errors.`
       );
     }
   }
@@ -1077,7 +1086,7 @@ function openSettingsModal() {
   populateProfileFields(sel.value);
 
   $("#setting-send-shortcut").value = state.settings.send_shortcut || "shift_enter";
-  $("#setting-compaction-threshold").value = state.settings.compaction_threshold || 16384;
+  $("#setting-compaction-threshold").value = state.settings.compaction_threshold || 28000;
   $("#setting-stall-timeout").value = state.settings.stall_timeout_seconds ?? 120;
   $("#setting-prefill-timeout").value = state.settings.prefill_timeout_seconds ?? 300;
   $("#setting-auto-detect-loops").checked = state.settings.auto_detect_loops !== false;
@@ -1858,7 +1867,7 @@ function bindEvents() {
     syncCurrentProfileEdits();
     const compactionVal = Math.max(
       2048,
-      parseInt($("#setting-compaction-threshold").value, 10) || 16384
+      parseInt($("#setting-compaction-threshold").value, 10) || 28000
     );
     const stallVal = Math.max(
       0,

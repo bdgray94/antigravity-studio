@@ -51,7 +51,7 @@ class AppSettings(BaseModel):
     profiles: list[ModelProfile] = Field(default_factory=list)
     auto_approve_commands: bool = False
     lightweight_preset: bool = True
-    compaction_threshold: int = 16384
+    compaction_threshold: int = 28000
     enable_git_tools: bool = True
     mcp_servers: list[McpServerEntry] = Field(default_factory=list)
     send_shortcut: Literal["enter", "shift_enter", "ctrl_enter"] = "shift_enter"

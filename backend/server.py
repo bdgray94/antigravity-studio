@@ -730,6 +730,17 @@ async def ws_session(
                         lower = raw_err.lower()
                         hint = ""
                         if (
+                            "max_token_limit" in lower
+                            or "checkpoint_config" in lower
+                            or "could not convert a single message before hitting truncation" in lower
+                        ):
+                            hint = (
+                                "\n\n**Tip:** Your **Auto-Compaction Threshold** in Settings is lower than the Antigravity SDK's "
+                                "base prompt + tool definitions (~16k tokens). Raise `OLLAMA_CONTEXT_LENGTH` to `32768` "
+                                "(with `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0`), set **Auto-Compaction Threshold** "
+                                "to `26000`–`28000`, and verify **Lightweight Preset** is ON."
+                            )
+                        elif (
                             "context length" in lower
                             or "prompt is longer" in lower
                             or "too many tokens" in lower
@@ -737,8 +748,8 @@ async def ws_session(
                         ):
                             hint = (
                                 "\n\n**Tip:** Your local server's context window is smaller than this prompt. "
-                                "Increase `OLLAMA_CONTEXT_LENGTH` (or LM Studio's Context Length) and set "
-                                "**Auto-Compaction Threshold** in Settings to ~65–75% of that limit, then start a fresh session."
+                                "Set `OLLAMA_CONTEXT_LENGTH=32768` (or higher in LM Studio) and set "
+                                "**Auto-Compaction Threshold** in Settings to ~`26000`–`28000`, then start a fresh session."
                             )
                         elif (
                             "compute error" in lower

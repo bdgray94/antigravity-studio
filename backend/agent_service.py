@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
@@ -33,6 +34,37 @@ class TurnStalledError(RuntimeError):
         super().__init__(message)
         self.reason = reason
         self.idle_sec = idle_sec
+
+
+class SdkFatalStepError(RuntimeError):
+    """Raised immediately when the Antigravity SDK logs a fatal System step error."""
+
+
+class _SdkErrorLogHandler(logging.Handler):
+    """Captures fatal SDK step errors logged to Python's root logger so turns fail fast."""
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        on_error: Callable[[str], None],
+    ) -> None:
+        super().__init__(level=logging.WARNING)
+        self._loop = loop
+        self._on_error = on_error
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return
+        if (
+            "System step error" in msg
+            or "Agent execution terminated due to error" in msg
+        ):
+            try:
+                self._loop.call_soon_threadsafe(self._on_error, msg)
+            except Exception:
+                pass
 
 
 def _detect_repetition_loop(tail: str) -> Optional[str]:
@@ -313,7 +345,7 @@ class AgentSessionManager:
             )
 
         # Configure automatic context compaction threshold
-        threshold = max(2048, int(settings.compaction_threshold or 16384))
+        threshold = max(2048, int(settings.compaction_threshold or 28000))
         if CompactionConfig is not None:
             common_kwargs["compaction_config"] = CompactionConfig(
                 token_threshold=threshold
@@ -438,8 +470,8 @@ class AgentSessionManager:
             runtime.current_task = task
             try:
                 return await task
-            except TurnStalledError:
-                # Reset the stuck SDK subprocess so the next retry starts fresh
+            except (TurnStalledError, SdkFatalStepError):
+                # Reset the stuck/failed SDK subprocess so the next retry starts fresh
                 await self.close_session(session_id)
                 raise
             finally:
@@ -478,7 +510,28 @@ class AgentSessionManager:
         prefill_timeout = max(0, int(getattr(settings, "prefill_timeout_seconds", 300) or 0))
         detect_loops = bool(settings.auto_detect_loops)
 
-        response = await runtime.agent.chat(payload)
+        loop = asyncio.get_running_loop()
+        sdk_fatal_exc: list[SdkFatalStepError] = []
+        stream_tasks: list[asyncio.Task[Any]] = []
+
+        def _on_sdk_fatal_error(msg: str) -> None:
+            if not sdk_fatal_exc:
+                sdk_fatal_exc.append(SdkFatalStepError(msg))
+            for t in stream_tasks:
+                if not t.done():
+                    t.cancel()
+
+        root_logger = logging.getLogger()
+        sdk_log_handler = _SdkErrorLogHandler(loop, _on_sdk_fatal_error)
+        root_logger.addHandler(sdk_log_handler)
+
+        try:
+            response = await runtime.agent.chat(payload)
+            if sdk_fatal_exc:
+                raise sdk_fatal_exc[0]
+        except Exception:
+            root_logger.removeHandler(sdk_log_handler)
+            raise
 
         text_chunks: list[str] = []
         thought_chunks: list[str] = []
@@ -559,11 +612,13 @@ class AgentSessionManager:
                                 reason="repetition_loop",
                             )
 
-        stream_tasks = [
-            asyncio.create_task(stream_thoughts()),
-            asyncio.create_task(stream_tools()),
-            asyncio.create_task(stream_text()),
-        ]
+        stream_tasks.extend(
+            [
+                asyncio.create_task(stream_thoughts()),
+                asyncio.create_task(stream_tools()),
+                asyncio.create_task(stream_text()),
+            ]
+        )
 
         async def heartbeat_watchdog() -> None:
             while not stop_heartbeat.is_set():
@@ -645,17 +700,22 @@ class AgentSessionManager:
         watchdog_task = asyncio.create_task(heartbeat_watchdog())
         try:
             await asyncio.gather(*stream_tasks)
+            if sdk_fatal_exc:
+                raise sdk_fatal_exc[0]
         except TurnStalledError:
             for t in stream_tasks:
                 t.cancel()
             raise
         except asyncio.CancelledError:
+            if sdk_fatal_exc:
+                raise sdk_fatal_exc[0] from None
             if stalled_exc:
                 raise stalled_exc[0] from None
             for t in stream_tasks:
                 t.cancel()
             raise
         finally:
+            root_logger.removeHandler(sdk_log_handler)
             stop_heartbeat.set()
             watchdog_task.cancel()
             await asyncio.gather(watchdog_task, *stream_tasks, return_exceptions=True)
