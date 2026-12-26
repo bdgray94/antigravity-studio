@@ -68,6 +68,8 @@ BOOT_ID = uuid.uuid4().hex[:12]
 
 agent_manager = AgentSessionManager()
 session_sockets: dict[str, set[WebSocket]] = {}
+active_turns: dict[str, dict[str, Any]] = {}
+session_last_errors: dict[str, dict[str, Any]] = {}
 
 _reboot_handler: Optional[Any] = None
 _reboot_in_progress = False
@@ -477,6 +479,8 @@ async def api_delete_session(
     _settings: AppSettings = Depends(verify_auth),
 ) -> dict[str, str]:
     await agent_manager.close_session(session_id)
+    active_turns.pop(session_id, None)
+    session_last_errors.pop(session_id, None)
     await storage.delete_session(session_id)
     return {"status": "deleted"}
 
@@ -491,7 +495,13 @@ async def api_list_messages(
         raise HTTPException(status_code=404, detail="Session not found")
     messages = await storage.list_messages(session_id)
     pending = agent_manager.list_pending_approvals(session_id)
-    return {"session": session, "messages": messages, "pending_approvals": pending}
+    return {
+        "session": session,
+        "messages": messages,
+        "pending_approvals": pending,
+        "active_turn": active_turns.get(session_id),
+        "last_error": session_last_errors.get(session_id),
+    }
 
 
 # ---------- Workspace Files & Git ----------
@@ -619,6 +629,10 @@ async def ws_session(
             data = await websocket.receive_json()
             msg_type = data.get("type")
 
+            if msg_type == "ping":
+                await websocket.send_json({"type": "pong"})
+                continue
+
             if msg_type == "approval_decision":
                 approval_id = str(data.get("approval_id", ""))
                 approved = bool(data.get("approved", False))
@@ -635,6 +649,8 @@ async def ws_session(
             if msg_type == "reset_runtime":
                 await agent_manager.cancel_turn(session_id)
                 await agent_manager.close_session(session_id)
+                active_turns.pop(session_id, None)
+                session_last_errors.pop(session_id, None)
                 await broadcast_session_event(
                     session_id, {"type": "runtime_reset"}
                 )
@@ -669,13 +685,38 @@ async def ws_session(
                 await broadcast_session_event(
                     session_id, {"type": "user_message", "message": user_msg}
                 )
+                session_last_errors.pop(session_id, None)
+                turn_snapshot: dict[str, Any] = {
+                    "running": True,
+                    "content": "",
+                    "thoughts": "",
+                    "tool_calls": [],
+                    "last_heartbeat": None,
+                }
+                active_turns[session_id] = turn_snapshot
                 await broadcast_session_event(session_id, {"type": "turn_start"})
+
+                async def _emit_and_track(
+                    ev: dict[str, Any],
+                    snap: dict[str, Any] = turn_snapshot,
+                ) -> None:
+                    etype = ev.get("type")
+                    if etype == "text_delta":
+                        snap["content"] += ev.get("delta") or ""
+                    elif etype == "thought_delta":
+                        snap["thoughts"] += ev.get("delta") or ""
+                    elif etype == "tool_call" and ev.get("tool_call"):
+                        snap["tool_calls"].append(ev["tool_call"])
+                    elif etype == "heartbeat":
+                        snap["last_heartbeat"] = ev
+                    await broadcast_session_event(session_id, ev)
 
                 # Run agent turn in background task so WS stays responsive to
                 # approval_decision and cancel frames!
                 async def _run_turn_bg(
                     p: str = prompt,
                     atts: list[dict[str, Any]] = attachments,
+                    snap: dict[str, Any] = turn_snapshot,
                 ) -> None:
                     current_settings = load_settings()
                     try:
@@ -685,7 +726,7 @@ async def ws_session(
                             prompt=p,
                             attachments=atts,
                             settings=current_settings,
-                            emit=lambda ev: broadcast_session_event(session_id, ev),
+                            emit=_emit_and_track,
                         )
                         assistant_msg = await storage.add_message(
                             session_id=session_id,
@@ -702,6 +743,8 @@ async def ws_session(
                             add_output_tokens=int(usage.get("output_tokens", 0)),
                         )
                         updated_session = await storage.get_session(session_id)
+                        if active_turns.get(session_id) is snap:
+                            active_turns.pop(session_id, None)
                         await broadcast_session_event(
                             session_id,
                             {
@@ -711,21 +754,27 @@ async def ws_session(
                             },
                         )
                     except asyncio.CancelledError:
+                        if active_turns.get(session_id) is snap:
+                            active_turns.pop(session_id, None)
                         await broadcast_session_event(
                             session_id,
                             {"type": "turn_cancelled", "cancelled": True},
                         )
                     except TurnStalledError as exc:
-                        await broadcast_session_event(
-                            session_id,
-                            {
-                                "type": "turn_stalled",
-                                "reason": exc.reason,
-                                "error": str(exc),
-                                "last_prompt": p,
-                            },
-                        )
+                        if active_turns.get(session_id) is snap:
+                            active_turns.pop(session_id, None)
+                        stall_ev = {
+                            "type": "turn_stalled",
+                            "id": f"stall-{uuid.uuid4().hex[:8]}",
+                            "reason": exc.reason,
+                            "error": str(exc),
+                            "last_prompt": p,
+                        }
+                        session_last_errors[session_id] = stall_ev
+                        await broadcast_session_event(session_id, stall_ev)
                     except Exception as exc:
+                        if active_turns.get(session_id) is snap:
+                            active_turns.pop(session_id, None)
                         raw_err = str(exc)
                         lower = raw_err.lower()
                         hint = ""
@@ -762,14 +811,17 @@ async def ws_session(
                                 "or lower `OLLAMA_CONTEXT_LENGTH`, then restart Ollama."
                             )
                         err_msg = f"Agent error: {raw_err}{hint}"
-                        await broadcast_session_event(
-                            session_id,
-                            {
-                                "type": "turn_error",
-                                "error": err_msg,
-                                "last_prompt": p,
-                            },
-                        )
+                        err_ev = {
+                            "type": "turn_error",
+                            "id": f"err-{uuid.uuid4().hex[:8]}",
+                            "error": err_msg,
+                            "last_prompt": p,
+                        }
+                        session_last_errors[session_id] = err_ev
+                        await broadcast_session_event(session_id, err_ev)
+                    finally:
+                        if active_turns.get(session_id) is snap:
+                            active_turns.pop(session_id, None)
 
                 asyncio.create_task(_run_turn_bg())
 

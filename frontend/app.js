@@ -13,6 +13,11 @@ const state = {
   pendingApprovals: [],
   pendingAttachments: [],
   ws: null,
+  wsLastMessageAt: 0,
+  wsPingTimer: null,
+  wsPongTimer: null,
+  wsReconnectTimer: null,
+  resyncInFlight: false,
   isStreaming: false,
   streamDraft: null,
   lastFailedPrompt: "",
@@ -195,6 +200,26 @@ async function bootstrap() {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
       document.title = "Antigravity Studio — Local Gemma 4 Workspace";
+      resyncActiveSession({ forceReconnectWs: false });
+    }
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) {
+      resyncActiveSession({ forceReconnectWs: true });
+    }
+  });
+  window.addEventListener("online", () => {
+    resyncActiveSession({ forceReconnectWs: true });
+  });
+  window.addEventListener("focus", () => {
+    if (
+      !document.hidden &&
+      state.activeSessionId &&
+      (!state.ws ||
+        state.ws.readyState !== WebSocket.OPEN ||
+        Date.now() - state.wsLastMessageAt > 15000)
+    ) {
+      resyncActiveSession({ forceReconnectWs: false });
     }
   });
 
@@ -503,6 +528,81 @@ function renderSessions() {
   }
 }
 
+function applySessionSnapshot(data, { isResync = false } = {}) {
+  const prevCount = state.messages.length;
+  $("#active-session-title").textContent = data.session.title;
+  updateTokenCounter(data.session);
+  state.messages = data.messages || [];
+  state.pendingApprovals = data.pending_approvals || [];
+
+  const activeTurn = data.active_turn;
+  const lastErr = data.last_error;
+
+  if (activeTurn && activeTurn.running) {
+    state.isStreaming = true;
+    state.lastFailedPrompt = "";
+    state.streamDraft = {
+      role: "assistant",
+      content: activeTurn.content || "",
+      thoughts: activeTurn.thoughts || "",
+      tool_calls: Array.isArray(activeTurn.tool_calls) ? [...activeTurn.tool_calls] : [],
+      streaming: true,
+    };
+    if (activeTurn.last_heartbeat) {
+      const hb = activeTurn.last_heartbeat;
+      const mode =
+        hb.phase === "waiting_approval"
+          ? "waiting"
+          : hb.state === "slow"
+          ? "slow"
+          : "active";
+      showActivityBar(formatHeartbeatText(hb), mode);
+    } else {
+      showActivityBar("Agent working…", "active");
+    }
+  } else {
+    state.isStreaming = false;
+    state.streamDraft = null;
+    if (lastErr && lastErr.error) {
+      const errId = lastErr.id || `err-${Date.now()}`;
+      state.lastFailedPrompt = lastErr.last_prompt || "";
+      if (!state.messages.some((m) => m.id === errId)) {
+        const prefix =
+          lastErr.type === "turn_stalled"
+            ? `**Watchdog stopped this turn (${lastErr.reason === "repetition_loop" ? "repetition loop" : "idle timeout"}):** `
+            : "**Error:** ";
+        state.messages.push({
+          id: errId,
+          role: "assistant",
+          content: `${prefix}${lastErr.error}`,
+          thoughts: "",
+          tool_calls: [],
+        });
+      }
+      showActivityBar(
+        lastErr.type === "turn_stalled"
+          ? lastErr.reason === "repetition_loop"
+            ? "Stopped repetition loop & reset agent"
+            : "Turn timed out & agent was reset"
+          : "Agent error occurred",
+        "stalled",
+        { showRetry: Boolean(state.lastFailedPrompt) }
+      );
+    } else {
+      hideActivityBar();
+    }
+  }
+
+  updateStreamingButtons();
+  renderMessages();
+  renderApprovals();
+
+  if (isResync && state.messages.length > prevCount) {
+    refreshFileTree();
+    refreshGitView();
+  }
+}
+
 async function selectSession(sessionId) {
   state.activeSessionId = sessionId;
   state.streamDraft = null;
@@ -511,13 +611,9 @@ async function selectSession(sessionId) {
   renderSessions();
 
   const data = await apiFetch(`/api/sessions/${sessionId}/messages`);
-  $("#active-session-title").textContent = data.session.title;
-  updateTokenCounter(data.session);
-  state.messages = data.messages || [];
-  state.pendingApprovals = data.pending_approvals || [];
-  renderMessages();
-  renderApprovals();
-  connectWebSocket(sessionId);
+  if (state.activeSessionId !== sessionId) return;
+  applySessionSnapshot(data, { isResync: false });
+  connectWebSocket(sessionId, { resyncOnOpen: false });
 }
 
 function updateTokenCounter(session) {
@@ -525,27 +621,130 @@ function updateTokenCounter(session) {
   $("#token-counter").textContent = `${total.toLocaleString()} tok`;
 }
 
-/* ---------- WebSocket Streaming ---------- */
+/* ---------- WebSocket Streaming & Mobile Resume ---------- */
 
-function connectWebSocket(sessionId) {
+function _clearWsTimers() {
+  if (state.wsPingTimer) {
+    clearInterval(state.wsPingTimer);
+    state.wsPingTimer = null;
+  }
+  if (state.wsPongTimer) {
+    clearTimeout(state.wsPongTimer);
+    state.wsPongTimer = null;
+  }
+  if (state.wsReconnectTimer) {
+    clearTimeout(state.wsReconnectTimer);
+    state.wsReconnectTimer = null;
+  }
+}
+
+function _probeWsLiveness(sessionId, timeoutMs = 3500) {
+  const ws = state.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    connectWebSocket(sessionId, { resyncOnOpen: true });
+    return;
+  }
+  if (state.wsPongTimer) {
+    clearTimeout(state.wsPongTimer);
+    state.wsPongTimer = null;
+  }
+  try {
+    ws.send(JSON.stringify({ type: "ping" }));
+  } catch {
+    connectWebSocket(sessionId, { resyncOnOpen: true });
+    return;
+  }
+  state.wsPongTimer = setTimeout(() => {
+    state.wsPongTimer = null;
+    if (state.ws === ws && state.activeSessionId === sessionId) {
+      // Half-open / zombie TCP socket after mobile sleep — force fresh reconnect
+      connectWebSocket(sessionId, { resyncOnOpen: true });
+    }
+  }, timeoutMs);
+}
+
+async function resyncActiveSession({ forceReconnectWs = false } = {}) {
+  const sid = state.activeSessionId;
+  if (!sid || state.resyncInFlight || state.rebootInProgress) return;
+  state.resyncInFlight = true;
+  try {
+    const data = await apiFetch(`/api/sessions/${sid}/messages`);
+    if (state.activeSessionId !== sid) return;
+    applySessionSnapshot(data, { isResync: true });
+
+    if (forceReconnectWs || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      connectWebSocket(sid, { resyncOnOpen: false });
+    } else {
+      _probeWsLiveness(sid, 3000);
+    }
+
+    // Reconnect host terminal WS if the Terminal tab is currently visible
+    const termView = $("#inspector-terminal-view");
+    if (termView && !termView.classList.contains("hidden")) {
+      ensureTerminalConnected();
+    }
+  } catch {
+    // Backend temporarily unreachable (e.g. phone just woke Wi-Fi) — retry WS reconnect
+    if (state.activeSessionId === sid && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
+      connectWebSocket(sid, { resyncOnOpen: true });
+    }
+  } finally {
+    state.resyncInFlight = false;
+  }
+}
+
+function connectWebSocket(sessionId, { resyncOnOpen = false } = {}) {
+  _clearWsTimers();
   if (state.ws) {
+    state.ws.onopen = null;
+    state.ws.onmessage = null;
     state.ws.onclose = null;
-    state.ws.close();
+    state.ws.onerror = null;
+    try {
+      state.ws.close();
+    } catch {}
   }
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const qs = state.token ? `?token=${encodeURIComponent(state.token)}` : "";
   const ws = new WebSocket(`${proto}://${location.host}/ws/sessions/${sessionId}${qs}`);
   state.ws = ws;
 
+  ws.onopen = () => {
+    if (state.ws !== ws) return;
+    state.wsLastMessageAt = Date.now();
+    if (resyncOnOpen) {
+      resyncActiveSession({ forceReconnectWs: false });
+    }
+    state.wsPingTimer = setInterval(() => {
+      if (state.ws !== ws || document.hidden) return;
+      if (ws.readyState === WebSocket.OPEN) {
+        _probeWsLiveness(sessionId, 5000);
+      }
+    }, 20000);
+  };
+
   ws.onmessage = (event) => {
+    if (state.ws !== ws) return;
+    state.wsLastMessageAt = Date.now();
     const msg = JSON.parse(event.data);
+    if (msg.type === "pong") {
+      if (state.wsPongTimer) {
+        clearTimeout(state.wsPongTimer);
+        state.wsPongTimer = null;
+      }
+      return;
+    }
     handleWsEvent(msg);
   };
 
   ws.onclose = () => {
+    if (state.ws !== ws) return;
+    _clearWsTimers();
     if (state.activeSessionId === sessionId) {
-      setTimeout(() => {
-        if (state.activeSessionId === sessionId) connectWebSocket(sessionId);
+      state.wsReconnectTimer = setTimeout(() => {
+        if (state.activeSessionId === sessionId) {
+          connectWebSocket(sessionId, { resyncOnOpen: true });
+        }
       }, 2000);
     }
   };
@@ -689,13 +888,16 @@ function handleWsEvent(ev) {
       state.isStreaming = false;
       state.streamDraft = null;
       state.lastFailedPrompt = ev.last_prompt || "";
-      state.messages.push({
-        id: `stall-${Date.now()}`,
-        role: "assistant",
-        content: `**Watchdog stopped this turn (${ev.reason === "repetition_loop" ? "repetition loop" : "idle timeout"}):** ${ev.error}`,
-        thoughts: "",
-        tool_calls: [],
-      });
+      const stallId = ev.id || `stall-${Date.now()}`;
+      if (!state.messages.some((m) => m.id === stallId)) {
+        state.messages.push({
+          id: stallId,
+          role: "assistant",
+          content: `**Watchdog stopped this turn (${ev.reason === "repetition_loop" ? "repetition loop" : "idle timeout"}):** ${ev.error}`,
+          thoughts: "",
+          tool_calls: [],
+        });
+      }
       updateStreamingButtons();
       renderMessages();
       showActivityBar(
@@ -714,13 +916,16 @@ function handleWsEvent(ev) {
       state.isStreaming = false;
       state.streamDraft = null;
       state.lastFailedPrompt = ev.last_prompt || "";
-      state.messages.push({
-        id: `err-${Date.now()}`,
-        role: "assistant",
-        content: `**Error:** ${ev.error}`,
-        thoughts: "",
-        tool_calls: [],
-      });
+      const errId = ev.id || `err-${Date.now()}`;
+      if (!state.messages.some((m) => m.id === errId)) {
+        state.messages.push({
+          id: errId,
+          role: "assistant",
+          content: `**Error:** ${ev.error}`,
+          thoughts: "",
+          tool_calls: [],
+        });
+      }
       updateStreamingButtons();
       renderMessages();
       showActivityBar("Agent error occurred", "stalled", {
