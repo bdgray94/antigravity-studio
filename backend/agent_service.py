@@ -37,34 +37,155 @@ class TurnStalledError(RuntimeError):
 
 
 class SdkFatalStepError(RuntimeError):
-    """Raised immediately when the Antigravity SDK logs a fatal System step error."""
+    """Raised immediately when the Antigravity SDK logs a fatal termination error."""
 
 
 class _SdkErrorLogHandler(logging.Handler):
-    """Captures fatal SDK step errors logged to Python's root logger so turns fail fast."""
+    """Captures fatal SDK termination logs so turns fail fast without aborting recoverable retries."""
 
     def __init__(
         self,
         loop: asyncio.AbstractEventLoop,
-        on_error: Callable[[str], None],
+        on_fatal: Callable[[str], None],
+        on_retry: Optional[Callable[[str], None]] = None,
     ) -> None:
         super().__init__(level=logging.WARNING)
         self._loop = loop
-        self._on_error = on_error
+        self._on_fatal = on_fatal
+        self._on_retry = on_retry
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             msg = record.getMessage()
         except Exception:
             return
-        if (
-            "System step error" in msg
-            or "Agent execution terminated due to error" in msg
-        ):
+        # Only abort when the SDK harness actually terminates execution (e.g. HTTP 2 max_token_limit).
+        # Recoverable warnings like `System step error (HTTP 0): The model produced an invalid tool call`
+        # are automatically retried by the SDK so the model can fix its tool arguments.
+        if "Agent execution terminated due to error" in msg:
             try:
-                self._loop.call_soon_threadsafe(self._on_error, msg)
+                self._loop.call_soon_threadsafe(self._on_fatal, msg)
             except Exception:
                 pass
+        elif "System step error" in msg and self._on_retry is not None:
+            try:
+                self._loop.call_soon_threadsafe(self._on_retry, msg)
+            except Exception:
+                pass
+
+
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+_TEXT_EXTS = {
+    ".txt", ".md", ".markdown", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg",
+    ".env", ".csv", ".tsv", ".log", ".xml", ".html", ".htm", ".css", ".scss",
+    ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py", ".pyi", ".sh", ".bash",
+    ".zsh", ".ps1", ".bat", ".cmd", ".sql", ".rs", ".go", ".java", ".kt", ".c",
+    ".cpp", ".cc", ".h", ".hpp", ".cs", ".rb", ".php", ".swift", ".r", ".lua",
+    ".dockerfile", ".gitignore", ".editorconfig",
+}
+MAX_INLINE_ATTACHMENT_CHARS = 20000
+MAX_READ_ATTACHMENT_BYTES = 262144
+
+
+def _try_read_text_attachment(path: str) -> Optional[str]:
+    """Read a UTF-8 text file safely if it is not binary (contains no NUL bytes)."""
+    try:
+        raw = Path(path).read_bytes()[: MAX_READ_ATTACHMENT_BYTES + 1]
+    except Exception:
+        return None
+    if b"\x00" in raw[:8192]:
+        return None
+    truncated_bytes = len(raw) > MAX_READ_ATTACHMENT_BYTES
+    text = raw[:MAX_READ_ATTACHMENT_BYTES].decode("utf-8", errors="replace")
+    if len(text) > MAX_INLINE_ATTACHMENT_CHARS:
+        return (
+            text[:MAX_INLINE_ATTACHMENT_CHARS]
+            + f"\n... [attachment truncated at {MAX_INLINE_ATTACHMENT_CHARS:,} characters]"
+        )
+    if truncated_bytes:
+        return text + "\n... [attachment truncated]"
+    return text
+
+
+def _build_prompt_payload(
+    prompt: str,
+    attachments: list[dict[str, Any]],
+) -> Any:
+    """Inline text/code attachments into the prompt and attach images/binary media safely."""
+    base_prompt = (prompt or "").strip() or "Please inspect the attached file(s)."
+    if not attachments:
+        return base_prompt
+
+    inline_sections: list[str] = []
+    binary_parts: list[Any] = []
+
+    for att in attachments:
+        path = att.get("path")
+        name = str(att.get("name") or (Path(path).name if path else "attachment"))
+        mime = str(att.get("mime_type") or "").lower()
+        if not path or not os.path.exists(path):
+            inline_sections.append(f"[Attached file `{name}` could not be found on host]")
+            continue
+
+        ext = Path(name).suffix.lower()
+        is_image = mime.startswith("image/") or ext in _IMAGE_EXTS
+        is_known_text = (
+            mime.startswith("text/")
+            or mime in (
+                "application/json",
+                "application/xml",
+                "application/javascript",
+                "application/x-yaml",
+                "application/yaml",
+                "application/toml",
+            )
+            or ext in _TEXT_EXTS
+        )
+
+        if is_image:
+            if sdk_from_file is not None:
+                try:
+                    binary_parts.append(sdk_from_file(path))
+                    inline_sections.append(f"[Attached image: `{name}`]")
+                    continue
+                except Exception as exc:
+                    inline_sections.append(
+                        f"[Attached image `{name}` could not be encoded for this runtime: {exc}]"
+                    )
+                    continue
+            inline_sections.append(f"[Attached image `{name}` — multimodal SDK unavailable]")
+            continue
+
+        # Inline text/code/config files (or any UTF-8 non-binary file) so OpenAI-compatible
+        # local models like Ollama/LM Studio can always read them directly.
+        text_body = _try_read_text_attachment(path)
+        if text_body is not None and (is_known_text or ext not in (".pdf", ".zip", ".tar", ".gz")):
+            lang = ext.lstrip(".")
+            inline_sections.append(
+                f"--- Attached file: `{name}` ---\n```{lang}\n{text_body}\n```"
+            )
+            continue
+
+        # Fallback for PDFs / audio / video / other binary files
+        if sdk_from_file is not None:
+            try:
+                binary_parts.append(sdk_from_file(path))
+                inline_sections.append(f"[Attached binary file: `{name}` ({mime or ext or 'file'})]")
+                continue
+            except Exception as exc:
+                inline_sections.append(
+                    f"[Attached binary file `{name}` could not be attached directly: {exc}]"
+                )
+                continue
+        inline_sections.append(f"[Attached binary file `{name}` — unsupported by current runtime]")
+
+    full_text = base_prompt
+    if inline_sections:
+        full_text = f"{base_prompt}\n\n" + "\n\n".join(inline_sections)
+
+    if binary_parts:
+        return [full_text, *binary_parts]
+    return full_text
 
 
 def _detect_repetition_loop(tail: str) -> Optional[str]:
@@ -485,14 +606,7 @@ class AgentSessionManager:
         settings: AppSettings,
         emit: EventCallback,
     ) -> dict[str, Any]:
-        payload: Any = prompt
-        if attachments and sdk_from_file is not None:
-            parts: list[Any] = [prompt]
-            for att in attachments:
-                path = att.get("path")
-                if path and os.path.exists(path):
-                    parts.append(sdk_from_file(path))
-            payload = parts
+        payload: Any = _build_prompt_payload(prompt, attachments)
 
         started_at = time.monotonic()
         turn_state: dict[str, Any] = {
@@ -521,8 +635,17 @@ class AgentSessionManager:
                 if not t.done():
                     t.cancel()
 
+        def _on_sdk_retry(_msg: str) -> None:
+            turn_state["last_activity"] = time.monotonic()
+            turn_state["phase"] = "prefilling"
+            turn_state["detail"] = "retrying tool call"
+
         root_logger = logging.getLogger()
-        sdk_log_handler = _SdkErrorLogHandler(loop, _on_sdk_fatal_error)
+        sdk_log_handler = _SdkErrorLogHandler(
+            loop,
+            on_fatal=_on_sdk_fatal_error,
+            on_retry=_on_sdk_retry,
+        )
         root_logger.addHandler(sdk_log_handler)
 
         try:

@@ -659,8 +659,10 @@ async def ws_session(
             if msg_type == "chat":
                 prompt = str(data.get("prompt", "")).strip()
                 attachments = data.get("attachments") or []
-                if not prompt:
+                if not prompt and not attachments:
                     continue
+                if not prompt:
+                    prompt = "Please inspect the attached file(s)."
 
                 # Auto-title new sessions from the first user prompt
                 existing_msgs = await storage.list_messages(session_id)

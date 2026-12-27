@@ -1120,16 +1120,17 @@ function renderComposerChips() {
 function sendPrompt() {
   const input = $("#prompt-input");
   const prompt = input.value.trim();
-  if (!prompt || state.isStreaming) return;
+  if ((!prompt && !state.pendingAttachments.length) || state.isStreaming) return;
   if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
     showToast("Reconnecting to session…");
+    resyncActiveSession({ forceReconnectWs: true });
     return;
   }
 
   state.ws.send(
     JSON.stringify({
       type: "chat",
-      prompt,
+      prompt: prompt || "Please inspect the attached file(s).",
       attachments: state.pendingAttachments,
     })
   );
