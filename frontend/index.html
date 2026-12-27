@@ -218,9 +218,26 @@
         <div class="terminal-quick-cmds">
           <button type="button" class="term-chip" data-term-cmd="ollama ps">ollama ps</button>
           <button type="button" class="term-chip" data-term-cmd="ollama list">ollama list</button>
-          <button type="button" class="term-chip" data-term-cmd="nvidia-smi">nvidia-smi</button>
           <button type="button" class="term-chip" data-term-cmd="git status">git status</button>
+          <button type="button" class="term-chip" data-term-cmd="git diff --stat">git diff</button>
+          <button type="button" class="term-chip" data-term-cmd="git log -n 5 --oneline">git log -5</button>
           <button type="button" class="term-chip" data-term-cmd="git pull">git pull</button>
+          <button type="button" class="term-chip" data-term-cmd="git stash">git stash</button>
+          <button type="button" class="term-chip" data-term-cmd="python -m pytest">pytest</button>
+          <button
+            type="button"
+            class="term-chip term-chip-danger"
+            data-term-cmd="git fetch --all; git reset --hard '@{u}'"
+            data-term-confirm="Force Pull will DISCARD all uncommitted local edits and reset this repo to match GitHub."
+            title="Discard all uncommitted changes and reset to remote branch"
+          >Force Pull</button>
+          <button
+            type="button"
+            class="term-chip term-chip-danger"
+            data-term-cmd="git clean -fd"
+            data-term-confirm="Clean Untracked will permanently DELETE all untracked files and folders in this repo."
+            title="Delete untracked files and folders"
+          >Clean Untracked</button>
         </div>
         <pre id="terminal-output" class="terminal-output mono"></pre>
         <form id="terminal-form" class="terminal-input-row">

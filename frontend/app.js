@@ -2319,6 +2319,10 @@ function bindEvents() {
   });
   $$("[data-term-cmd]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (btn.dataset.termConfirm) {
+        const cwdLabel = state.termCwd || "the current folder";
+        if (!confirm(`${btn.dataset.termConfirm}\n\nDirectory: ${cwdLabel}`)) return;
+      }
       ensureTerminalConnected();
       runTerminalCommand(btn.dataset.termCmd);
     });
