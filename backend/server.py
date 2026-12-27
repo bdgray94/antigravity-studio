@@ -26,7 +26,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -1309,9 +1309,19 @@ async def manifest() -> FileResponse:
 
 @app.get("/sw.js")
 async def service_worker() -> FileResponse:
-    return FileResponse(FRONTEND_DIR / "sw.js", media_type="application/javascript")
+    return FileResponse(
+        FRONTEND_DIR / "sw.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 @app.get("/")
-async def index() -> FileResponse:
-    return FileResponse(FRONTEND_DIR / "index.html")
+async def index() -> HTMLResponse:
+    html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+    html = html.replace("/static/styles.css", f"/static/styles.css?v={BOOT_ID}")
+    html = html.replace("/static/app.js", f"/static/app.js?v={BOOT_ID}")
+    return HTMLResponse(
+        content=html,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
