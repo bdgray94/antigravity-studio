@@ -504,6 +504,223 @@ async def api_list_messages(
     }
 
 
+# ---------- Cross-Session Project Memory & Handoff ----------
+
+
+class UpdateMemoryRequest(BaseModel):
+    memory: str
+
+
+def _build_session_transcript(messages: list[dict[str, Any]], max_chars: int = 10000) -> str:
+    """Flatten recent session messages & tool call targets into a compact transcript."""
+    parts: list[str] = []
+    for msg in messages:
+        role = (msg.get("role") or "user").upper()
+        content = (msg.get("content") or "").strip()
+        if len(content) > 1400:
+            content = content[:1100] + "\n...[trimmed]...\n" + content[-250:]
+        tool_notes: list[str] = []
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            tname = tc.get("name") or "tool"
+            args = tc.get("args") or {}
+            target = (
+                args.get("path")
+                or args.get("file_path")
+                or args.get("TargetFile")
+                or args.get("command")
+                or ""
+            )
+            if target:
+                tool_notes.append(f"{tname}({str(target)[:80]})")
+            else:
+                tool_notes.append(str(tname))
+        block = f"[{role}]"
+        if tool_notes:
+            block += f" Tools: {', '.join(tool_notes[:8])}"
+        if content:
+            block += f"\n{content}"
+        parts.append(block)
+
+    joined = "\n\n".join(parts)
+    if len(joined) > max_chars:
+        joined = "...[earlier messages omitted]...\n\n" + joined[-max_chars:]
+    return joined
+
+
+def _build_fallback_handoff_memory(
+    existing_memory: str,
+    messages: list[dict[str, Any]],
+    git_info: dict[str, Any],
+) -> str:
+    """Deterministic fallback digest when the local LLM is unavailable or busy."""
+    lines: list[str] = []
+    if existing_memory.strip():
+        lines.append("### Previous Project Notes")
+        lines.append(existing_memory.strip()[:1200])
+
+    user_msgs = [
+        (m.get("content") or "").strip()
+        for m in messages
+        if m.get("role") == "user" and (m.get("content") or "").strip()
+    ]
+    if user_msgs:
+        lines.append("\n### Recent Requests")
+        for req in user_msgs[-4:]:
+            snippet = " ".join(req.split())[:220]
+            lines.append(f"- {snippet}")
+
+    changed = git_info.get("changed_files") or []
+    if changed:
+        lines.append("\n### Modified Files (Git)")
+        for item in changed[:12]:
+            if isinstance(item, dict):
+                lines.append(f"- {item.get('status', 'M')} {item.get('path', '')}")
+            else:
+                lines.append(f"- {item}")
+
+    assistant_msgs = [
+        (m.get("content") or "").strip()
+        for m in messages
+        if m.get("role") == "assistant" and (m.get("content") or "").strip()
+    ]
+    if assistant_msgs:
+        lines.append("\n### Last Agent Update")
+        lines.append(assistant_msgs[-1][:900])
+
+    return "\n".join(lines).strip()[:3600]
+
+
+async def _summarize_session_memory(
+    project: dict[str, Any],
+    messages: list[dict[str, Any]],
+    settings: AppSettings,
+) -> tuple[str, str]:
+    """Produce a compact (<900 tok) project memory update via tool-free local LLM call or fallback."""
+    existing_memory = (project.get("memory") or "").strip()
+    git_info = get_git_overview(project["path"])
+    transcript = _build_session_transcript(messages)
+
+    changed_list = []
+    for item in (git_info.get("changed_files") or [])[:15]:
+        if isinstance(item, dict):
+            changed_list.append(f"{item.get('status', 'M')} {item.get('path', '')}")
+        else:
+            changed_list.append(str(item))
+    git_block = "\n".join(changed_list) if changed_list else "(none detected)"
+
+    profile = get_active_profile(settings)
+    if (
+        not settings.demo_mode
+        and profile.provider == "openai"
+        and profile.base_url.strip()
+        and profile.model.strip()
+        and messages
+    ):
+        url = f"{profile.base_url.rstrip('/')}/chat/completions"
+        sys_prompt = (
+            "You update a compact Project Memory note so a fresh coding agent session can "
+            "immediately continue work in this workspace. Output concise markdown bullets under "
+            "4 headings: Goal, Completed & Modified Files, Key Decisions/Constraints, and Next Steps. "
+            "Keep the entire response under 350 words (plain markdown, no preamble)."
+        )
+        user_prompt = (
+            f"Project: {project['name']}\n\n"
+            f"Existing Project Memory:\n{existing_memory or '(none yet)'}\n\n"
+            f"Current Git Modified Files:\n{git_block}\n\n"
+            f"Recent Session Transcript:\n{transcript}\n\n"
+            "Write the updated, consolidated Project Memory now:"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=25.0) as client:
+                resp = await client.post(
+                    url,
+                    json={
+                        "model": profile.model,
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "temperature": 0.2,
+                        "max_tokens": 700,
+                        "stream": False,
+                    },
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    choices = data.get("choices") or []
+                    if choices:
+                        msg_obj = choices[0].get("message") or {}
+                        text = (msg_obj.get("content") or "").strip()
+                        if len(text) >= 40:
+                            return text[:3600], "llm"
+        except Exception:
+            pass
+
+    return _build_fallback_handoff_memory(existing_memory, messages, git_info), "fallback"
+
+
+@app.get("/api/projects/{project_id}/memory")
+async def api_get_project_memory(
+    project_id: str,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {"project_id": project_id, "memory": proj.get("memory") or ""}
+
+
+@app.put("/api/projects/{project_id}/memory")
+async def api_update_project_memory(
+    project_id: str,
+    req: UpdateMemoryRequest,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.update_project_memory(project_id, req.memory)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {"project_id": project_id, "memory": proj.get("memory") or ""}
+
+
+@app.post("/api/sessions/{session_id}/handoff")
+async def api_handoff_session(
+    session_id: str,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    """Summarize the current session into Project Memory and start a fresh session."""
+    session = await storage.get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    project = await storage.get_project(session["project_id"])
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    messages = await storage.list_messages(session_id)
+    new_memory, source = await _summarize_session_memory(project, messages, settings)
+    await storage.update_project_memory(project["id"], new_memory)
+
+    # Close the old session's SDK subprocess cleanly so resources are freed
+    await agent_manager.cancel_turn(session_id)
+    await agent_manager.close_session(session_id)
+    active_turns.pop(session_id, None)
+    session_last_errors.pop(session_id, None)
+
+    base_title = (session.get("title") or "Session").replace(" (cont.)", "").strip()
+    next_title = f"{base_title[:36]} (cont.)" if base_title else "Continued Session"
+    new_session = await storage.create_session(
+        project_id=project["id"],
+        title=next_title,
+        model_profile_id=settings.active_profile_id,
+    )
+    return {
+        "session": new_session,
+        "memory": new_memory,
+        "summary_source": source,
+    }
+
+
 # ---------- Workspace Files & Git ----------
 
 
@@ -721,6 +938,8 @@ async def ws_session(
                     snap: dict[str, Any] = turn_snapshot,
                 ) -> None:
                     current_settings = load_settings()
+                    latest_proj = await storage.get_project(project["id"])
+                    proj_memory = (latest_proj or project).get("memory") or ""
                     try:
                         result = await agent_manager.run_turn(
                             session_id=session_id,
@@ -729,6 +948,7 @@ async def ws_session(
                             attachments=atts,
                             settings=current_settings,
                             emit=_emit_and_track,
+                            project_memory=proj_memory,
                         )
                         assistant_msg = await storage.add_message(
                             session_id=session_id,
@@ -780,11 +1000,24 @@ async def ws_session(
                         raw_err = str(exc)
                         lower = raw_err.lower()
                         hint = ""
+                        suggest_handoff = False
                         if (
+                            "checkpoint_empty_summary" in lower
+                            or "context summarization" in lower
+                            or "cortex_step_type_checkpoint" in lower
+                        ):
+                            suggest_handoff = True
+                            hint = (
+                                "\n\n**Tip:** This session hit the context compaction limit and the local model returned "
+                                "an empty summary. Tap **Continue in New Session** below to save a compact Project Memory "
+                                "handoff and pick up right where you left off in a clean session."
+                            )
+                        elif (
                             "max_token_limit" in lower
                             or "checkpoint_config" in lower
                             or "could not convert a single message before hitting truncation" in lower
                         ):
+                            suggest_handoff = True
                             hint = (
                                 "\n\n**Tip:** Your **Auto-Compaction Threshold** in Settings is lower than the Antigravity SDK's "
                                 "base prompt + tool definitions (~16k tokens). Raise `OLLAMA_CONTEXT_LENGTH` to `32768` "
@@ -797,10 +1030,11 @@ async def ws_session(
                             or "too many tokens" in lower
                             or "n_ctx" in lower
                         ):
+                            suggest_handoff = True
                             hint = (
                                 "\n\n**Tip:** Your local server's context window is smaller than this prompt. "
-                                "Set `OLLAMA_CONTEXT_LENGTH=32768` (or higher in LM Studio) and set "
-                                "**Auto-Compaction Threshold** in Settings to ~`26000`–`28000`, then start a fresh session."
+                                "Tap **Continue in New Session** below to carry Project Memory into a fresh session, "
+                                "or raise `OLLAMA_CONTEXT_LENGTH` in Settings."
                             )
                         elif (
                             "compute error" in lower
@@ -818,6 +1052,7 @@ async def ws_session(
                             "id": f"err-{uuid.uuid4().hex[:8]}",
                             "error": err_msg,
                             "last_prompt": p,
+                            "suggest_handoff": suggest_handoff,
                         }
                         session_last_errors[session_id] = err_ev
                         await broadcast_session_event(session_id, err_ev)

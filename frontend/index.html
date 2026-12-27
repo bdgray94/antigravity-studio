@@ -103,6 +103,12 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <button id="btn-project-memory" class="icon-btn" title="Project Memory (shared across sessions in this folder)" aria-label="Project Memory">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5.5 3.5h9a1.5 1.5 0 011.5 1.5v11.5l-6-3.2-6 3.2V5a1.5 1.5 0 011.5-1.5z" stroke-linejoin="round"/></svg>
+          </button>
+          <button id="btn-handoff-session" class="icon-btn" title="Save session summary to Project Memory &amp; continue in a fresh session" aria-label="Continue in New Session">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 5.5A2.5 2.5 0 016.5 3H11m5 7l-3.2-3.2M16 10l-3.2 3.2M16 10H8.5M11 17H6.5A2.5 2.5 0 014 14.5v-9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
           <button id="btn-notifications" class="icon-btn" title="Enable browser &amp; Pixel notifications" aria-label="Notifications">
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M10 3a4.5 4.5 0 00-4.5 4.5v2.6c0 .7-.3 1.4-.8 1.9L3.8 13h12.4l-.9-1c-.5-.5-.8-1.2-.8-1.9V7.5A4.5 4.5 0 0010 3z" stroke-linejoin="round"/><path d="M8.3 15.2a1.8 1.8 0 003.4 0" stroke-linecap="round"/></svg>
           </button>
@@ -130,6 +136,7 @@
           <span id="activity-text" class="activity-text">Working…</span>
         </div>
         <div class="activity-actions">
+          <button id="btn-handoff-turn" type="button" class="btn btn-primary btn-xs hidden" title="Summarize into Project Memory and start a clean session">Continue in New Session</button>
           <button id="btn-retry-turn" type="button" class="btn btn-primary btn-xs hidden">Retry</button>
           <button id="btn-reset-runtime" type="button" class="btn btn-ghost btn-xs" title="Force-restart the local SDK process without losing chat history">Reset Agent</button>
         </div>
@@ -537,6 +544,39 @@
       </div>
       <div class="modal-actions">
         <button type="button" class="btn btn-primary" data-close-modal="connect-modal">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Project Memory Modal -->
+  <div id="memory-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="memory-modal-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h2 id="memory-modal-title">Project Memory</h2>
+        <button class="icon-btn modal-close" data-close-modal="memory-modal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body stack-md">
+        <p class="muted small-text">
+          Shared automatically across every session in <strong id="memory-modal-project">this project</strong> (capped at ~1,000 tokens so it never bloats local context). Stored in Studio's database—not added to Git.
+        </p>
+        <div class="field">
+          <label for="memory-textarea">Remembered Context, Decisions &amp; Next Steps</label>
+          <textarea
+            id="memory-textarea"
+            class="textarea mono"
+            rows="12"
+            maxlength="4000"
+            placeholder="No project memory saved yet. Tap 'Save & Continue in New Session' anytime to summarize your current session here, or type persistent notes manually."
+          ></textarea>
+          <span id="memory-char-count" class="muted small-text mono">0 / 4,000 chars (~0 tok)</span>
+        </div>
+      </div>
+      <div class="modal-actions" style="justify-content: space-between; flex-wrap: wrap; gap: 8px;">
+        <button id="btn-memory-clear" type="button" class="btn btn-ghost btn-sm">Clear</button>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button id="btn-memory-handoff" type="button" class="btn btn-secondary btn-sm">Summarize Session → New Session</button>
+          <button id="btn-memory-save" type="button" class="btn btn-primary btn-sm">Save Memory</button>
+        </div>
       </div>
     </div>
   </div>

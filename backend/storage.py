@@ -29,6 +29,7 @@ async def init_db() -> None:
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 path TEXT NOT NULL UNIQUE,
+                memory TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 last_opened_at TEXT NOT NULL
             );
@@ -59,6 +60,13 @@ async def init_db() -> None:
             );
             """
         )
+        # Migrate existing databases that predate project memory
+        async with db.execute("PRAGMA table_info(projects)") as cur:
+            cols = {row[1] for row in await cur.fetchall()}
+        if "memory" not in cols:
+            await db.execute(
+                "ALTER TABLE projects ADD COLUMN memory TEXT NOT NULL DEFAULT ''"
+            )
         await db.commit()
 
 
@@ -114,9 +122,22 @@ async def create_or_open_project(path: str, name: Optional[str] = None) -> dict[
             "id": project_id,
             "name": display_name,
             "path": resolved,
+            "memory": "",
             "created_at": now,
             "last_opened_at": now,
         }
+
+
+async def update_project_memory(project_id: str, memory: str) -> Optional[dict[str, Any]]:
+    """Save capped cross-session memory notes for a project."""
+    cleaned = (memory or "").strip()[:4000]
+    async with aiosqlite.connect(DB_FILE) as db:
+        await db.execute(
+            "UPDATE projects SET memory = ? WHERE id = ?",
+            (cleaned, project_id),
+        )
+        await db.commit()
+    return await get_project(project_id)
 
 
 async def delete_project(project_id: str) -> None:

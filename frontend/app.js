@@ -349,11 +349,12 @@ async function requestOrTestNotifications() {
   showToast("Test notification sent");
 }
 
-function showActivityBar(text, mode = "active", { showRetry = false } = {}) {
+function showActivityBar(text, mode = "active", { showRetry = false, showHandoff = false } = {}) {
   const bar = $("#activity-bar");
   const dot = $("#activity-dot");
   const label = $("#activity-text");
   const retryBtn = $("#btn-retry-turn");
+  const handoffBtn = $("#btn-handoff-turn");
   if (!bar) return;
 
   bar.classList.remove("hidden", "slow", "stalled");
@@ -363,7 +364,8 @@ function showActivityBar(text, mode = "active", { showRetry = false } = {}) {
   if (mode === "stalled") bar.classList.add("stalled");
   dot.classList.add(mode);
   label.textContent = text;
-  retryBtn.classList.toggle("hidden", !showRetry);
+  if (retryBtn) retryBtn.classList.toggle("hidden", !showRetry);
+  if (handoffBtn) handoffBtn.classList.toggle("hidden", !showHandoff);
 }
 
 function hideActivityBar() {
@@ -478,6 +480,7 @@ async function selectProject(projectId) {
   localStorage.setItem("ag_active_project", projectId);
   const proj = state.projects.find((p) => p.id === projectId);
   $("#active-project-name").textContent = proj ? proj.name : "Workspace";
+  updateMemoryButtonIndicator();
   renderProjects();
 
   state.sessions = await apiFetch(`/api/projects/${projectId}/sessions`);
@@ -491,6 +494,88 @@ async function selectProject(projectId) {
   renderSessions();
   await selectSession(state.sessions[0].id);
   await Promise.all([refreshFileTree(), refreshGitView()]);
+}
+
+function updateMemoryButtonIndicator() {
+  const btn = $("#btn-project-memory");
+  if (!btn) return;
+  const proj = state.projects.find((p) => p.id === state.activeProjectId);
+  const hasMemory = Boolean(proj && proj.memory && proj.memory.trim());
+  btn.classList.toggle("notify-on", hasMemory);
+  btn.title = hasMemory
+    ? "Project Memory active (click to view or edit)"
+    : "Project Memory (empty — click to add notes or summarize a session)";
+}
+
+function updateMemoryCharCount() {
+  const ta = $("#memory-textarea");
+  const counter = $("#memory-char-count");
+  if (!ta || !counter) return;
+  const len = ta.value.length;
+  const estTok = Math.round(len / 4);
+  counter.textContent = `${len.toLocaleString()} / 4,000 chars (~${estTok.toLocaleString()} tok)`;
+}
+
+async function openMemoryModal() {
+  if (!state.activeProjectId) return;
+  const proj = state.projects.find((p) => p.id === state.activeProjectId);
+  $("#memory-modal-project").textContent = proj ? proj.name : "this project";
+  try {
+    const data = await apiFetch(`/api/projects/${state.activeProjectId}/memory`);
+    if (proj) proj.memory = data.memory || "";
+    $("#memory-textarea").value = data.memory || "";
+  } catch (err) {
+    $("#memory-textarea").value = proj?.memory || "";
+    showToast(`Could not load memory: ${err.message}`);
+  }
+  updateMemoryCharCount();
+  updateMemoryButtonIndicator();
+  $("#memory-modal").classList.remove("hidden");
+}
+
+async function saveProjectMemory(newText) {
+  if (!state.activeProjectId) return;
+  const data = await apiFetch(`/api/projects/${state.activeProjectId}/memory`, {
+    method: "PUT",
+    body: JSON.stringify({ memory: newText }),
+  });
+  const proj = state.projects.find((p) => p.id === state.activeProjectId);
+  if (proj) proj.memory = data.memory || "";
+  updateMemoryButtonIndicator();
+  return data;
+}
+
+async function handoffToNewSession() {
+  if (!state.activeSessionId || !state.activeProjectId) return;
+  if (state.handoffInFlight) return;
+  state.handoffInFlight = true;
+  $("#memory-modal").classList.add("hidden");
+  showActivityBar("Summarizing session into Project Memory…", "active");
+  try {
+    const data = await apiFetch(`/api/sessions/${state.activeSessionId}/handoff`, {
+      method: "POST",
+    });
+    const proj = state.projects.find((p) => p.id === state.activeProjectId);
+    if (proj) proj.memory = data.memory || "";
+    updateMemoryButtonIndicator();
+
+    if (data.session) {
+      state.sessions.unshift(data.session);
+      renderSessions();
+      await selectSession(data.session.id);
+    }
+    hideActivityBar();
+    const note =
+      data.summary_source === "llm"
+        ? "Project Memory updated — continuing in fresh session!"
+        : "Saved session digest to Project Memory — continuing in fresh session!";
+    showToast(note);
+  } catch (err) {
+    hideActivityBar();
+    showToast(`Handoff failed: ${err.message}`);
+  } finally {
+    state.handoffInFlight = false;
+  }
 }
 
 function renderSessions() {
@@ -584,9 +669,14 @@ function applySessionSnapshot(data, { isResync = false } = {}) {
           ? lastErr.reason === "repetition_loop"
             ? "Stopped repetition loop & reset agent"
             : "Turn timed out & agent was reset"
+          : lastErr.suggest_handoff
+          ? "Context / compaction limit reached"
           : "Agent error occurred",
         "stalled",
-        { showRetry: Boolean(state.lastFailedPrompt) }
+        {
+          showRetry: Boolean(state.lastFailedPrompt) && !lastErr.suggest_handoff,
+          showHandoff: Boolean(lastErr.suggest_handoff),
+        }
       );
     } else {
       hideActivityBar();
@@ -928,9 +1018,14 @@ function handleWsEvent(ev) {
       }
       updateStreamingButtons();
       renderMessages();
-      showActivityBar("Agent error occurred", "stalled", {
-        showRetry: Boolean(state.lastFailedPrompt),
-      });
+      showActivityBar(
+        ev.suggest_handoff ? "Context / compaction limit reached" : "Agent error occurred",
+        "stalled",
+        {
+          showRetry: Boolean(state.lastFailedPrompt) && !ev.suggest_handoff,
+          showHandoff: Boolean(ev.suggest_handoff),
+        }
+      );
       if (state.settings?.notify_on_complete !== false) {
         notifyUser("Agent Error", ev.error, { urgent: true });
       }
@@ -1946,6 +2041,33 @@ function bindEvents() {
     await selectSession(created.id);
     if (window.innerWidth <= 960) setMobileView("chat");
   });
+
+  // Project Memory & One-Tap Handoff to New Session
+  $("#btn-project-memory").addEventListener("click", openMemoryModal);
+  $("#btn-handoff-session").addEventListener("click", handoffToNewSession);
+  $("#btn-handoff-turn").addEventListener("click", handoffToNewSession);
+  $("#memory-textarea").addEventListener("input", updateMemoryCharCount);
+  $("#btn-memory-save").addEventListener("click", async () => {
+    try {
+      await saveProjectMemory($("#memory-textarea").value);
+      $("#memory-modal").classList.add("hidden");
+      showToast("Project Memory saved");
+    } catch (err) {
+      showToast(`Failed to save memory: ${err.message}`);
+    }
+  });
+  $("#btn-memory-clear").addEventListener("click", async () => {
+    if (!confirm("Clear saved Project Memory for this project?")) return;
+    try {
+      $("#memory-textarea").value = "";
+      updateMemoryCharCount();
+      await saveProjectMemory("");
+      showToast("Project Memory cleared");
+    } catch (err) {
+      showToast(`Failed to clear memory: ${err.message}`);
+    }
+  });
+  $("#btn-memory-handoff").addEventListener("click", handoffToNewSession);
 
   // Add Project modal
   $("#btn-add-project").addEventListener("click", () => {

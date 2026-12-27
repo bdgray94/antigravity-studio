@@ -422,7 +422,11 @@ class AgentSessionManager:
             await self.close_session(sid)
 
     def _fingerprint(
-        self, workspace_path: str, profile: ModelProfile, settings: AppSettings
+        self,
+        workspace_path: str,
+        profile: ModelProfile,
+        settings: AppSettings,
+        project_memory: str = "",
     ) -> str:
         return json.dumps(
             {
@@ -438,6 +442,7 @@ class AgentSessionManager:
                 "enable_git_tools": settings.enable_git_tools,
                 "mcp_servers": [s.model_dump() for s in settings.mcp_servers],
                 "system_instructions": settings.system_instructions,
+                "project_memory": (project_memory or "").strip()[:4000],
             },
             sort_keys=True,
         )
@@ -503,6 +508,7 @@ class AgentSessionManager:
         workspace_path: str,
         profile: ModelProfile,
         settings: AppSettings,
+        project_memory: str = "",
     ) -> Any:
         ensure_app_dirs()
         workspace = os.path.abspath(os.path.expanduser(workspace_path))
@@ -585,8 +591,19 @@ class AgentSessionManager:
 
             common_kwargs["hooks"] = [_notify_compaction]
 
+        sys_parts: list[str] = []
         if settings.system_instructions.strip():
-            common_kwargs["system_instructions"] = settings.system_instructions.strip()
+            sys_parts.append(settings.system_instructions.strip())
+        mem_clean = (project_memory or "").strip()[:4000]
+        if mem_clean:
+            sys_parts.append(
+                "## Project Memory (carried over from previous sessions in this workspace)\n"
+                "Use this as background context for what was already built, decided, and modified. "
+                "Verify files on disk if anything looks outdated.\n\n"
+                f"{mem_clean}"
+            )
+        if sys_parts:
+            common_kwargs["system_instructions"] = "\n\n".join(sys_parts)
 
         if profile.provider == "litert":
             model_path = os.path.abspath(os.path.expanduser(profile.model_path))
@@ -616,8 +633,9 @@ class AgentSessionManager:
         workspace_path: str,
         profile: ModelProfile,
         settings: AppSettings,
+        project_memory: str = "",
     ) -> ActiveSessionRuntime:
-        fp = self._fingerprint(workspace_path, profile, settings)
+        fp = self._fingerprint(workspace_path, profile, settings, project_memory)
         existing = self._sessions.get(session_id)
         if existing and existing.config_fingerprint == fp:
             return existing
@@ -625,7 +643,9 @@ class AgentSessionManager:
         if existing:
             await self.close_session(session_id)
 
-        cfg = self._build_sdk_config(session_id, workspace_path, profile, settings)
+        cfg = self._build_sdk_config(
+            session_id, workspace_path, profile, settings, project_memory=project_memory
+        )
         agent = Agent(cfg)
         await agent.__aenter__()
         runtime = ActiveSessionRuntime(
@@ -645,6 +665,7 @@ class AgentSessionManager:
         attachments: list[dict[str, Any]],
         settings: AppSettings,
         emit: EventCallback,
+        project_memory: str = "",
     ) -> dict[str, Any]:
         """Run one agent turn, streaming thoughts, tool calls, and text tokens."""
         self.set_emitter(session_id, emit)
@@ -678,6 +699,7 @@ class AgentSessionManager:
             workspace_path=workspace_path,
             profile=profile,
             settings=settings,
+            project_memory=project_memory,
         )
 
         async with runtime.lock:
