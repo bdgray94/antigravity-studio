@@ -107,11 +107,82 @@ def _try_read_text_attachment(path: str) -> Optional[str]:
     return text
 
 
+def _extract_pdf_text(path: str) -> Optional[str]:
+    """Extract readable text from a PDF file using pypdf, capped for local context limits."""
+    try:
+        from pypdf import PdfReader  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    try:
+        reader = PdfReader(path)
+        total_pages = len(reader.pages)
+        chunks: list[str] = []
+        total_chars = 0
+        included_pages = 0
+        for idx, page in enumerate(reader.pages, start=1):
+            page_text = (page.extract_text() or "").strip()
+            if not page_text:
+                continue
+            section = f"[Page {idx}/{total_pages}]\n{page_text}"
+            if total_chars + len(section) > MAX_INLINE_ATTACHMENT_CHARS:
+                remaining = MAX_INLINE_ATTACHMENT_CHARS - total_chars
+                if remaining > 200:
+                    chunks.append(section[:remaining])
+                    included_pages = idx
+                chunks.append(
+                    f"\n... [PDF truncated at {MAX_INLINE_ATTACHMENT_CHARS:,} characters; "
+                    f"showing through page {included_pages or idx} of {total_pages}]"
+                )
+                break
+            chunks.append(section)
+            total_chars += len(section) + 2
+            included_pages = idx
+        extracted = "\n\n".join(chunks).strip()
+        if not extracted:
+            return "(PDF contained no selectable text — it may be a scanned image PDF.)"
+        return extracted
+    except Exception:
+        return None
+
+
+def _extract_docx_text(path: str) -> Optional[str]:
+    """Extract paragraph text from a .docx file using only the Python standard library."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        paragraphs: list[str] = []
+        for para in root.iter():
+            if para.tag.endswith("}p") or para.tag == "p":
+                texts = [
+                    elem.text
+                    for elem in para.iter()
+                    if (elem.tag.endswith("}t") or elem.tag == "t") and elem.text
+                ]
+                line = "".join(texts).strip()
+                if line:
+                    paragraphs.append(line)
+        extracted = "\n\n".join(paragraphs).strip()
+        if not extracted:
+            return None
+        if len(extracted) > MAX_INLINE_ATTACHMENT_CHARS:
+            return (
+                extracted[:MAX_INLINE_ATTACHMENT_CHARS]
+                + f"\n... [document truncated at {MAX_INLINE_ATTACHMENT_CHARS:,} characters]"
+            )
+        return extracted
+    except Exception:
+        return None
+
+
 def _build_prompt_payload(
     prompt: str,
     attachments: list[dict[str, Any]],
 ) -> Any:
-    """Inline text/code attachments into the prompt and attach images/binary media safely."""
+    """Inline text/code/PDF/DOCX attachments into the prompt and attach images safely."""
     base_prompt = (prompt or "").strip() or "Please inspect the attached file(s)."
     if not attachments:
         return base_prompt
@@ -129,6 +200,12 @@ def _build_prompt_payload(
 
         ext = Path(name).suffix.lower()
         is_image = mime.startswith("image/") or ext in _IMAGE_EXTS
+        is_pdf = mime == "application/pdf" or ext == ".pdf"
+        is_docx = (
+            mime
+            == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            or ext == ".docx"
+        )
         is_known_text = (
             mime.startswith("text/")
             or mime in (
@@ -156,17 +233,42 @@ def _build_prompt_payload(
             inline_sections.append(f"[Attached image `{name}` — multimodal SDK unavailable]")
             continue
 
+        if is_pdf:
+            pdf_text = _extract_pdf_text(path)
+            if pdf_text is not None:
+                inline_sections.append(
+                    f"--- Attached PDF content: `{name}` "
+                    "(already extracted below — do not call view_file on it) ---\n"
+                    f"{pdf_text}\n"
+                    f"--- End of `{name}` ---"
+                )
+                continue
+
+        if is_docx:
+            docx_text = _extract_docx_text(path)
+            if docx_text is not None:
+                inline_sections.append(
+                    f"--- Attached document content: `{name}` "
+                    "(already extracted below — do not call view_file on it) ---\n"
+                    f"{docx_text}\n"
+                    f"--- End of `{name}` ---"
+                )
+                continue
+
         # Inline text/code/config files (or any UTF-8 non-binary file) so OpenAI-compatible
         # local models like Ollama/LM Studio can always read them directly.
         text_body = _try_read_text_attachment(path)
-        if text_body is not None and (is_known_text or ext not in (".pdf", ".zip", ".tar", ".gz")):
+        if text_body is not None and (is_known_text or ext not in (".pdf", ".docx", ".zip", ".tar", ".gz")):
             lang = ext.lstrip(".")
             inline_sections.append(
-                f"--- Attached file: `{name}` ---\n```{lang}\n{text_body}\n```"
+                f"--- Attached file content: `{name}` "
+                "(already included below — do not call view_file on it) ---\n"
+                f"```{lang}\n{text_body}\n```\n"
+                f"--- End of `{name}` ---"
             )
             continue
 
-        # Fallback for PDFs / audio / video / other binary files
+        # Fallback for audio / video / other binary files
         if sdk_from_file is not None:
             try:
                 binary_parts.append(sdk_from_file(path))
