@@ -125,9 +125,21 @@
       <div id="approvals-container" class="approvals-container hidden"></div>
 
       <!-- Messages Stream -->
-      <section id="messages-scroll" class="messages-scroll" aria-live="polite">
-        <div id="messages-list" class="messages-list"></div>
-      </section>
+      <div class="messages-stage">
+        <section id="messages-scroll" class="messages-scroll" aria-live="polite">
+          <div id="messages-list" class="messages-list"></div>
+        </section>
+        <button
+          id="btn-scroll-bottom"
+          type="button"
+          class="scroll-bottom-btn hidden"
+          title="Jump to latest message"
+          aria-label="Jump to latest message"
+        >
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M10 5v10M5.5 10.5L10 15l4.5-4.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Latest</span>
+        </button>
+      </div>
 
       <!-- Live Activity / Stall Watchdog Bar -->
       <div id="activity-bar" class="activity-bar hidden" role="status" aria-live="polite">

@@ -20,6 +20,11 @@ const state = {
   resyncInFlight: false,
   isStreaming: false,
   streamDraft: null,
+  streamDom: null,
+  streamRenderRaf: null,
+  autoScroll: true,
+  scrollingToBottom: false,
+  openThoughtKeys: new Set(),
   lastFailedPrompt: "",
   swRegistration: null,
   openFilePath: null,
@@ -683,8 +688,9 @@ function applySessionSnapshot(data, { isResync = false } = {}) {
     }
   }
 
+  cancelStreamRender();
   updateStreamingButtons();
-  renderMessages();
+  renderMessages({ forceScrollBottom: !isResync });
   renderApprovals();
 
   if (isResync && state.messages.length > prevCount) {
@@ -694,9 +700,14 @@ function applySessionSnapshot(data, { isResync = false } = {}) {
 }
 
 async function selectSession(sessionId) {
+  cancelStreamRender();
   state.activeSessionId = sessionId;
   state.streamDraft = null;
+  state.streamDom = null;
   state.isStreaming = false;
+  state.autoScroll = true;
+  state.scrollingToBottom = false;
+  state.openThoughtKeys.clear();
   updateStreamingButtons();
   renderSessions();
 
@@ -857,6 +868,7 @@ function handleWsEvent(ev) {
       break;
     }
     case "turn_start": {
+      cancelStreamRender();
       state.isStreaming = true;
       state.lastFailedPrompt = "";
       state.streamDraft = {
@@ -868,7 +880,8 @@ function handleWsEvent(ev) {
       };
       updateStreamingButtons();
       showActivityBar("Starting agent session…", "active");
-      renderMessages();
+      ensureStreamingRow();
+      syncStreamingRow();
       break;
     }
     case "heartbeat": {
@@ -885,14 +898,14 @@ function handleWsEvent(ev) {
     case "thought_delta": {
       if (!state.streamDraft) return;
       state.streamDraft.thoughts += ev.delta || "";
-      renderMessages();
+      scheduleStreamRender();
       break;
     }
     case "tool_call": {
       if (!state.streamDraft) return;
       state.streamDraft.tool_calls.push(ev.tool_call);
       showActivityBar(`Running ${ev.tool_call?.name || "tool"}…`, "active");
-      renderMessages();
+      scheduleStreamRender();
       refreshFileTree();
       refreshGitView();
       break;
@@ -900,7 +913,7 @@ function handleWsEvent(ev) {
     case "text_delta": {
       if (!state.streamDraft) return;
       state.streamDraft.content += ev.delta || "";
-      renderMessages();
+      scheduleStreamRender();
       break;
     }
     case "approval_request": {
@@ -928,11 +941,21 @@ function handleWsEvent(ev) {
       break;
     }
     case "turn_complete": {
+      cancelStreamRender();
+      const keepThoughtsOpen =
+        !state.autoScroll && Boolean(state.streamDom?.thoughtDetails?.open);
       state.isStreaming = false;
       state.streamDraft = null;
+      state.streamDom = null;
       hideActivityBar();
       if (ev.message && !state.messages.some((m) => m.id === ev.message.id)) {
         state.messages.push(ev.message);
+      }
+      if (keepThoughtsOpen && ev.message) {
+        const msgKey = ev.message.id
+          ? String(ev.message.id)
+          : `idx-${state.messages.length - 1}`;
+        state.openThoughtKeys.add(msgKey);
       }
       if (ev.session) updateTokenCounter(ev.session);
       updateStreamingButtons();
@@ -946,20 +969,24 @@ function handleWsEvent(ev) {
       break;
     }
     case "turn_cancelled": {
+      cancelStreamRender();
       state.isStreaming = false;
       hideActivityBar();
       if (state.streamDraft && state.streamDraft.content) {
         state.messages.push({ ...state.streamDraft, streaming: false });
       }
       state.streamDraft = null;
+      state.streamDom = null;
       updateStreamingButtons();
       renderMessages();
       showToast("Generation stopped");
       break;
     }
     case "runtime_reset": {
+      cancelStreamRender();
       state.isStreaming = false;
       state.streamDraft = null;
+      state.streamDom = null;
       hideActivityBar();
       updateStreamingButtons();
       showToast("Agent runtime reset — ready for your next prompt");
@@ -975,8 +1002,10 @@ function handleWsEvent(ev) {
       break;
     }
     case "turn_stalled": {
+      cancelStreamRender();
       state.isStreaming = false;
       state.streamDraft = null;
+      state.streamDom = null;
       state.lastFailedPrompt = ev.last_prompt || "";
       const stallId = ev.id || `stall-${Date.now()}`;
       if (!state.messages.some((m) => m.id === stallId)) {
@@ -1003,8 +1032,10 @@ function handleWsEvent(ev) {
       break;
     }
     case "turn_error": {
+      cancelStreamRender();
       state.isStreaming = false;
       state.streamDraft = null;
+      state.streamDom = null;
       state.lastFailedPrompt = ev.last_prompt || "";
       const errId = ev.id || `err-${Date.now()}`;
       if (!state.messages.some((m) => m.id === errId)) {
@@ -1086,14 +1117,225 @@ function sendApproval(approvalId, approved) {
   );
 }
 
-function renderMessages() {
+const SCROLL_BOTTOM_THRESHOLD = 48;
+
+function isScrollerNearBottom(el = $("#messages-scroll")) {
+  if (!el) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= SCROLL_BOTTOM_THRESHOLD;
+}
+
+function updateScrollBottomButton() {
+  const btn = $("#btn-scroll-bottom");
+  const scroller = $("#messages-scroll");
+  if (!btn || !scroller) return;
+  const canScroll = scroller.scrollHeight - scroller.clientHeight > SCROLL_BOTTOM_THRESHOLD;
+  btn.classList.toggle("hidden", state.autoScroll || !canScroll);
+}
+
+function scrollMessagesToBottom({ smooth = false } = {}) {
+  const scroller = $("#messages-scroll");
+  if (!scroller) return;
+  if (smooth) {
+    state.scrollingToBottom = true;
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+  } else {
+    state.scrollingToBottom = false;
+    scroller.scrollTop = scroller.scrollHeight;
+  }
+  updateScrollBottomButton();
+}
+
+function cancelStreamRender() {
+  if (state.streamRenderRaf !== null) {
+    cancelAnimationFrame(state.streamRenderRaf);
+    state.streamRenderRaf = null;
+  }
+}
+
+function scheduleStreamRender() {
+  if (state.streamRenderRaf !== null) return;
+  state.streamRenderRaf = requestAnimationFrame(() => {
+    state.streamRenderRaf = null;
+    if (!state.streamDraft) return;
+    ensureStreamingRow();
+    syncStreamingRow();
+  });
+}
+
+function createToolChip(tc) {
+  const chip = document.createElement("span");
+  chip.className = "tool-chip";
+  const argPreview = tc.args?.path || tc.args?.command || "";
+  chip.innerHTML = `<span class="tool-dot"></span><span>${escapeHtml(tc.name)}${argPreview ? `: ${escapeHtml(String(argPreview).slice(0, 36))}` : ""}</span>`;
+  return chip;
+}
+
+function createMessageRow(msg, msgKey) {
+  const row = document.createElement("div");
+  row.className = `message-row ${msg.role}`;
+
+  const bubble = document.createElement("div");
+  bubble.className = "message-bubble";
+
+  if (msg.role === "user") {
+    bubble.textContent = msg.content;
+    if (msg.attachments && msg.attachments.length) {
+      const attRow = document.createElement("div");
+      attRow.className = "message-attachments";
+      for (const att of msg.attachments) {
+        const pill = document.createElement("span");
+        pill.className = "attach-pill";
+        pill.textContent = `📎 ${att.name}`;
+        attRow.appendChild(pill);
+      }
+      bubble.appendChild(attRow);
+    }
+  } else {
+    if (msg.thoughts) {
+      const details = document.createElement("details");
+      details.className = "thought-box";
+      if (state.openThoughtKeys.has(msgKey)) details.open = true;
+      const summary = document.createElement("summary");
+      summary.textContent = "Thought process";
+      const content = document.createElement("div");
+      content.className = "thought-content";
+      content.textContent = msg.thoughts;
+      details.appendChild(summary);
+      details.appendChild(content);
+      details.addEventListener("toggle", () => {
+        if (details.open) state.openThoughtKeys.add(msgKey);
+        else state.openThoughtKeys.delete(msgKey);
+      });
+      bubble.appendChild(details);
+    }
+
+    if (msg.tool_calls && msg.tool_calls.length) {
+      const toolsRow = document.createElement("div");
+      toolsRow.className = "tool-calls-row";
+      for (const tc of msg.tool_calls) {
+        toolsRow.appendChild(createToolChip(tc));
+      }
+      bubble.appendChild(toolsRow);
+    }
+
+    bubble.appendChild(renderMarkdown(msg.content || ""));
+  }
+
+  row.appendChild(bubble);
+
+  if (msg.usage && msg.usage.total_tokens) {
+    const meta = document.createElement("span");
+    meta.className = "msg-meta";
+    meta.textContent = `${msg.usage.total_tokens.toLocaleString()} tokens`;
+    row.appendChild(meta);
+  }
+
+  return row;
+}
+
+function createStreamingRow({ thoughtOpen = true } = {}) {
+  const row = document.createElement("div");
+  row.className = "message-row assistant";
+  row.dataset.streamingRow = "true";
+
+  const bubble = document.createElement("div");
+  bubble.className = "message-bubble";
+
+  const mdHost = document.createElement("div");
+  bubble.appendChild(mdHost);
+  row.appendChild(bubble);
+
+  return {
+    row,
+    bubble,
+    thoughtDetails: null,
+    thoughtContent: null,
+    thoughtDefaultOpen: thoughtOpen,
+    renderedThoughts: "",
+    toolsRow: null,
+    renderedToolCount: 0,
+    mdHost,
+    renderedContent: null,
+  };
+}
+
+function ensureStreamingRow() {
   const list = $("#messages-list");
+  if (!list || !state.streamDraft) return;
+  if (state.streamDom && state.streamDom.row.parentNode === list) return;
+  const empty = list.querySelector(".empty-state");
+  if (empty) empty.remove();
+  state.streamDom = createStreamingRow({ thoughtOpen: true });
+  list.appendChild(state.streamDom.row);
+}
+
+function syncStreamingRow() {
+  const draft = state.streamDraft;
+  const dom = state.streamDom;
+  if (!draft || !dom) return;
+
+  if (draft.thoughts) {
+    if (!dom.thoughtDetails) {
+      const details = document.createElement("details");
+      details.className = "thought-box";
+      details.open = dom.thoughtDefaultOpen;
+      const summary = document.createElement("summary");
+      summary.textContent = "Thinking…";
+      const content = document.createElement("div");
+      content.className = "thought-content";
+      details.appendChild(summary);
+      details.appendChild(content);
+      dom.bubble.insertBefore(details, dom.toolsRow || dom.mdHost);
+      dom.thoughtDetails = details;
+      dom.thoughtContent = content;
+    }
+    if (draft.thoughts !== dom.renderedThoughts) {
+      dom.renderedThoughts = draft.thoughts;
+      dom.thoughtContent.textContent = draft.thoughts;
+    }
+  }
+
+  if (draft.tool_calls && draft.tool_calls.length > dom.renderedToolCount) {
+    if (!dom.toolsRow) {
+      const toolsRow = document.createElement("div");
+      toolsRow.className = "tool-calls-row";
+      dom.bubble.insertBefore(toolsRow, dom.mdHost);
+      dom.toolsRow = toolsRow;
+    }
+    for (let i = dom.renderedToolCount; i < draft.tool_calls.length; i++) {
+      dom.toolsRow.appendChild(createToolChip(draft.tool_calls[i]));
+    }
+    dom.renderedToolCount = draft.tool_calls.length;
+  }
+
+  const nextContent = draft.content || "…";
+  if (nextContent !== dom.renderedContent) {
+    dom.renderedContent = nextContent;
+    dom.mdHost.replaceChildren(renderMarkdown(nextContent));
+  }
+
+  if (state.autoScroll && !state.scrollingToBottom) {
+    scrollMessagesToBottom({ smooth: false });
+  } else {
+    updateScrollBottomButton();
+  }
+}
+
+function renderMessages({ forceScrollBottom = false } = {}) {
+  const list = $("#messages-list");
+  const scroller = $("#messages-scroll");
+  const prevScrollTop = scroller ? scroller.scrollTop : 0;
+  const prevStreamThoughtOpen =
+    state.streamDom && state.streamDom.thoughtDetails
+      ? state.streamDom.thoughtDetails.open
+      : true;
+
   list.innerHTML = "";
+  state.streamDom = null;
 
-  const all = [...state.messages];
-  if (state.streamDraft) all.push(state.streamDraft);
+  const hasAny = state.messages.length > 0 || Boolean(state.streamDraft);
 
-  if (all.length === 0) {
+  if (!hasAny) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
     empty.innerHTML = `
@@ -1125,68 +1367,28 @@ function renderMessages() {
       });
     });
     list.appendChild(empty);
+    updateScrollBottomButton();
     return;
   }
 
-  for (const msg of all) {
-    const row = document.createElement("div");
-    row.className = `message-row ${msg.role}`;
+  state.messages.forEach((msg, idx) => {
+    const msgKey = msg.id ? String(msg.id) : `idx-${idx}`;
+    list.appendChild(createMessageRow(msg, msgKey));
+  });
 
-    const bubble = document.createElement("div");
-    bubble.className = "message-bubble";
-
-    if (msg.role === "user") {
-      bubble.textContent = msg.content;
-      if (msg.attachments && msg.attachments.length) {
-        const attRow = document.createElement("div");
-        attRow.className = "message-attachments";
-        for (const att of msg.attachments) {
-          const pill = document.createElement("span");
-          pill.className = "attach-pill";
-          pill.textContent = `📎 ${att.name}`;
-          attRow.appendChild(pill);
-        }
-        bubble.appendChild(attRow);
-      }
-    } else {
-      if (msg.thoughts) {
-        const details = document.createElement("details");
-        details.className = "thought-box";
-        if (msg.streaming) details.open = true;
-        details.innerHTML = `<summary>${msg.streaming ? "Thinking…" : "Thought process"}</summary><div class="thought-content">${escapeHtml(msg.thoughts)}</div>`;
-        bubble.appendChild(details);
-      }
-
-      if (msg.tool_calls && msg.tool_calls.length) {
-        const toolsRow = document.createElement("div");
-        toolsRow.className = "tool-calls-row";
-        for (const tc of msg.tool_calls) {
-          const chip = document.createElement("span");
-          chip.className = "tool-chip";
-          const argPreview = tc.args?.path || tc.args?.command || "";
-          chip.innerHTML = `<span class="tool-dot"></span><span>${escapeHtml(tc.name)}${argPreview ? `: ${escapeHtml(String(argPreview).slice(0, 36))}` : ""}</span>`;
-          toolsRow.appendChild(chip);
-        }
-        bubble.appendChild(toolsRow);
-      }
-
-      bubble.appendChild(renderMarkdown(msg.content || (msg.streaming ? "…" : "")));
-    }
-
-    row.appendChild(bubble);
-
-    if (msg.usage && msg.usage.total_tokens) {
-      const meta = document.createElement("span");
-      meta.className = "msg-meta";
-      meta.textContent = `${msg.usage.total_tokens.toLocaleString()} tokens`;
-      row.appendChild(meta);
-    }
-
-    list.appendChild(row);
+  if (state.streamDraft) {
+    state.streamDom = createStreamingRow({ thoughtOpen: prevStreamThoughtOpen });
+    list.appendChild(state.streamDom.row);
+    syncStreamingRow();
   }
 
-  const scroller = $("#messages-scroll");
-  scroller.scrollTop = scroller.scrollHeight;
+  if (forceScrollBottom || state.autoScroll) {
+    state.autoScroll = true;
+    scrollMessagesToBottom({ smooth: false });
+  } else if (scroller) {
+    scroller.scrollTop = prevScrollTop;
+    updateScrollBottomButton();
+  }
 }
 
 /* ---------- Composer & Uploads ---------- */
@@ -1221,6 +1423,9 @@ function sendPrompt() {
     resyncActiveSession({ forceReconnectWs: true });
     return;
   }
+
+  state.autoScroll = true;
+  state.scrollingToBottom = false;
 
   state.ws.send(
     JSON.stringify({
@@ -1895,6 +2100,40 @@ function bindEvents() {
       $("#pin-error").classList.remove("hidden");
     }
   });
+
+  // Smart chat auto-scroll & Jump to Latest button
+  const messagesScroll = $("#messages-scroll");
+  if (messagesScroll) {
+    const cancelSmoothJump = () => {
+      state.scrollingToBottom = false;
+    };
+    messagesScroll.addEventListener("wheel", cancelSmoothJump, { passive: true });
+    messagesScroll.addEventListener("touchstart", cancelSmoothJump, { passive: true });
+    messagesScroll.addEventListener("pointerdown", cancelSmoothJump, { passive: true });
+    messagesScroll.addEventListener(
+      "scroll",
+      () => {
+        const nearBottom = isScrollerNearBottom(messagesScroll);
+        if (state.scrollingToBottom) {
+          if (nearBottom) {
+            state.scrollingToBottom = false;
+            state.autoScroll = true;
+          }
+        } else {
+          state.autoScroll = nearBottom;
+        }
+        updateScrollBottomButton();
+      },
+      { passive: true }
+    );
+  }
+  const scrollBottomBtn = $("#btn-scroll-bottom");
+  if (scrollBottomBtn) {
+    scrollBottomBtn.addEventListener("click", () => {
+      state.autoScroll = true;
+      scrollMessagesToBottom({ smooth: true });
+    });
+  }
 
   // Theme, Notifications & Inspector toggles
   $("#btn-notifications").addEventListener("click", requestOrTestNotifications);
