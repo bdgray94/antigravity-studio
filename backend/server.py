@@ -75,12 +75,18 @@ from .workspace_fs import (
     write_workspace_file,
 )
 from .host_tools import (
+    add_to_host_path,
+    apply_extra_path_entries,
     apply_saved_env_to_process,
+    detect_agy_cli,
     get_host_env_snapshot,
+    get_user_path_entries,
     read_git_version,
+    remove_from_host_path,
     resolve_cd_command,
     restart_ollama,
     spawn_terminal_process,
+    test_agy_cli,
     update_host_env,
 )
 
@@ -160,6 +166,7 @@ async def lifespan(_app: FastAPI):
     ensure_app_dirs()
     settings = load_settings()
     apply_saved_env_to_process(settings.host_env)
+    apply_extra_path_entries(settings.extra_path_entries)
     await storage.init_db()
     # Ensure at least one default project exists on first launch
     projects = await storage.list_projects()
@@ -1671,6 +1678,79 @@ async def api_restart_ollama(
     settings: AppSettings = Depends(verify_auth),
 ) -> dict[str, Any]:
     return await restart_ollama(settings.host_env)
+
+
+class HostPathModifyRequest(BaseModel):
+    path: str
+    persist_os: bool = True
+
+
+@app.get("/api/host/path")
+async def api_get_host_path(
+    scan: bool = Query(default=False, description="Deep-scan common folders for agy CLI"),
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    agy_info = await asyncio.to_thread(detect_agy_cli, scan)
+    return {
+        "platform": platform.system(),
+        "extra_path_entries": list(settings.extra_path_entries or []),
+        "user_path_entries": get_user_path_entries(),
+        "agy": agy_info,
+    }
+
+
+@app.post("/api/host/path/add")
+async def api_add_host_path(
+    req: HostPathModifyRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    try:
+        added_dir, new_extra, warnings = add_to_host_path(
+            raw_path=req.path,
+            existing_extra=settings.extra_path_entries,
+            persist_os=req.persist_os,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    settings.extra_path_entries = new_extra
+    save_settings(settings)
+    agy_info = await asyncio.to_thread(detect_agy_cli, False)
+    return {
+        "added_dir": added_dir,
+        "extra_path_entries": new_extra,
+        "user_path_entries": get_user_path_entries(),
+        "warnings": warnings,
+        "agy": agy_info,
+    }
+
+
+@app.post("/api/host/path/remove")
+async def api_remove_host_path(
+    req: HostPathModifyRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    new_extra, warnings = remove_from_host_path(
+        raw_path=req.path,
+        existing_extra=settings.extra_path_entries,
+        persist_os=req.persist_os,
+    )
+    settings.extra_path_entries = new_extra
+    save_settings(settings)
+    agy_info = await asyncio.to_thread(detect_agy_cli, False)
+    return {
+        "extra_path_entries": new_extra,
+        "user_path_entries": get_user_path_entries(),
+        "warnings": warnings,
+        "agy": agy_info,
+    }
+
+
+@app.post("/api/host/agy/test")
+async def api_test_agy(
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    return await test_agy_cli()
 
 
 # ---------- Remote Host Terminal WebSocket ----------

@@ -2388,6 +2388,7 @@ function openSettingsModal() {
     state.settings.mcp_servers = [];
   }
   renderMcpServers();
+  loadHostPathIntoSettings({ scan: false });
   loadHostEnvIntoSettings();
   updateServerVersionInfo();
 
@@ -2493,6 +2494,158 @@ function updateServerVersionInfo() {
     el.title = g.subject || "";
   } else {
     el.textContent = state.health?.supervised ? "Supervised mode" : "Direct mode";
+  }
+}
+
+function renderHostPathState(data) {
+  const statusEl = $("#agy-path-status");
+  const candEl = $("#agy-candidates-list");
+  const extraEl = $("#host-path-extra-list");
+  const userEntriesEl = $("#host-path-user-entries");
+  if (!statusEl) return;
+
+  const agy = data?.agy || {};
+  if (agy.on_path) {
+    statusEl.innerHTML = `<span style="color: var(--success); font-weight: 600;">✓ <code>agy</code> is on PATH</span> <span class="muted mono" style="font-size:11.5px">(${escapeHtml(agy.resolved_path || "")})</span>`;
+  } else if (Array.isArray(agy.candidates) && agy.candidates.length) {
+    statusEl.innerHTML = `<span style="color: var(--warn); font-weight: 600;">⚠ Found <code>agy</code> on disk, not yet on PATH</span>`;
+  } else {
+    statusEl.innerHTML = `<span class="muted"><code>agy</code> not found on PATH yet — click <strong>Scan Host for agy</strong> or paste its folder below.</span>`;
+  }
+
+  if (candEl) {
+    candEl.innerHTML = "";
+    const cands = Array.isArray(agy.candidates) ? agy.candidates : [];
+    if (!agy.on_path && cands.length) {
+      candEl.classList.remove("hidden");
+      for (const c of cands) {
+        const row = document.createElement("div");
+        row.className = "mcp-item";
+        row.innerHTML = `
+          <div class="mcp-item-info" style="min-width:0">
+            <div style="min-width:0">
+              <div class="mono" style="font-weight:500;font-size:12px">${escapeHtml(c.dir)}</div>
+              <div class="mcp-item-cmd" title="${escapeHtml(c.exe)}">Found: ${escapeHtml(c.exe)}</div>
+            </div>
+          </div>
+          <button type="button" class="btn btn-primary btn-xs">Add to PATH</button>
+        `;
+        row.querySelector("button").addEventListener("click", () => addHostPathEntry(c.dir));
+        candEl.appendChild(row);
+      }
+    } else {
+      candEl.classList.add("hidden");
+    }
+  }
+
+  if (extraEl) {
+    extraEl.innerHTML = "";
+    const extras = Array.isArray(data?.extra_path_entries) ? data.extra_path_entries : [];
+    if (!extras.length) {
+      extraEl.innerHTML = `<p class="muted small-text" style="margin:0">No custom PATH folders added via Studio yet.</p>`;
+    } else {
+      for (const dirPath of extras) {
+        const row = document.createElement("div");
+        row.className = "mcp-item";
+        row.innerHTML = `
+          <div class="mcp-item-info" style="min-width:0">
+            <div class="mono" style="font-size:12px; overflow:hidden; text-overflow:ellipsis;" title="${escapeHtml(dirPath)}">${escapeHtml(dirPath)}</div>
+          </div>
+          <button type="button" class="icon-btn" title="Remove from PATH" aria-label="Remove">✕</button>
+        `;
+        row.querySelector("button").addEventListener("click", () => removeHostPathEntry(dirPath));
+        extraEl.appendChild(row);
+      }
+    }
+  }
+
+  if (userEntriesEl) {
+    const entries = Array.isArray(data?.user_path_entries) ? data.user_path_entries : [];
+    userEntriesEl.textContent = entries.length ? entries.join("\n") : "(empty)";
+  }
+}
+
+async function loadHostPathIntoSettings({ scan = false } = {}) {
+  const statusEl = $("#agy-path-status");
+  if (scan && statusEl) {
+    statusEl.textContent = "Scanning host folders for agy…";
+  }
+  try {
+    const data = await apiFetch(`/api/host/path?scan=${scan ? "true" : "false"}`);
+    renderHostPathState(data);
+    if (scan) {
+      const count = data?.agy?.candidates?.length || 0;
+      if (data?.agy?.on_path) {
+        showToast("agy is already on PATH!");
+      } else if (count > 0) {
+        showToast(`Found ${count} agy location(s) — click Add to PATH!`);
+      } else {
+        showToast("agy not found in standard folders — paste its folder path below.");
+      }
+    }
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Could not inspect PATH: ${err.message}`;
+  }
+}
+
+async function addHostPathEntry(rawPath) {
+  const dir = String(rawPath || "").trim();
+  if (!dir) {
+    showToast("Enter a folder path (or path to agy.exe) first.");
+    return;
+  }
+  const persistOs = $("#host-path-persist-os")?.checked !== false;
+  try {
+    const data = await apiFetch("/api/host/path/add", {
+      method: "POST",
+      body: JSON.stringify({ path: dir, persist_os: persistOs }),
+    });
+    renderHostPathState(data);
+    const input = $("#host-path-new-dir");
+    if (input) input.value = "";
+    const warn = data.warnings && data.warnings.length ? ` (${data.warnings.join("; ")})` : "";
+    showToast(`Added ${data.added_dir} to PATH${warn}`);
+  } catch (err) {
+    showToast(`Failed to add PATH entry: ${err.message}`);
+  }
+}
+
+async function removeHostPathEntry(rawPath) {
+  const persistOs = $("#host-path-persist-os")?.checked !== false;
+  try {
+    const data = await apiFetch("/api/host/path/remove", {
+      method: "POST",
+      body: JSON.stringify({ path: rawPath, persist_os: persistOs }),
+    });
+    renderHostPathState(data);
+    showToast("Removed folder from PATH");
+  } catch (err) {
+    showToast(`Failed to remove PATH entry: ${err.message}`);
+  }
+}
+
+async function testAgyCli() {
+  const outEl = $("#agy-test-output");
+  if (outEl) {
+    outEl.classList.remove("hidden");
+    outEl.textContent = "Running `agy --version`…";
+  }
+  try {
+    const res = await apiFetch("/api/host/agy/test", { method: "POST" });
+    if (outEl) {
+      outEl.classList.remove("hidden");
+      outEl.style.color = res.ok ? "var(--success)" : "var(--danger)";
+      outEl.textContent = res.ok
+        ? `✓ ${res.output} (${res.executable})`
+        : `✕ ${res.output}`;
+    }
+    showToast(res.ok ? "agy CLI is working!" : "agy test failed");
+  } catch (err) {
+    if (outEl) {
+      outEl.classList.remove("hidden");
+      outEl.style.color = "var(--danger)";
+      outEl.textContent = `✕ ${err.message}`;
+    }
   }
 }
 
@@ -3579,6 +3732,21 @@ function bindEvents() {
   $("#btn-update-reboot").addEventListener("click", triggerUpdateAndReboot);
   $("#btn-settings-reboot").addEventListener("click", triggerUpdateAndReboot);
   $("#btn-reboot-reload").addEventListener("click", () => location.reload());
+
+  // Host PATH & agy CLI Controls
+  $("#btn-scan-agy")?.addEventListener("click", () =>
+    loadHostPathIntoSettings({ scan: true })
+  );
+  $("#btn-test-agy")?.addEventListener("click", testAgyCli);
+  $("#btn-add-host-path")?.addEventListener("click", () =>
+    addHostPathEntry($("#host-path-new-dir")?.value || "")
+  );
+  $("#host-path-new-dir")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addHostPathEntry(e.target.value);
+    }
+  });
 
   // Host Environment & Ollama Controls
   $("#btn-add-host-env").addEventListener("click", () => {

@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
@@ -476,3 +477,364 @@ async def spawn_terminal_process(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
+
+
+# ---------- Host PATH Management & `agy` CLI Detection ----------
+
+
+def _path_key(entry: str) -> str:
+    """Canonical comparison key for PATH deduplication."""
+    cleaned = entry.strip().strip('"').rstrip("\\/")
+    return cleaned.lower() if platform.system() == "Windows" else cleaned
+
+
+def normalize_path_dir(raw_path: str) -> str:
+    """Expand env vars / ~ and strip executable filename if a full binary path was pasted."""
+    cleaned = (raw_path or "").strip().strip('"').strip("'")
+    if not cleaned:
+        raise ValueError("Directory path cannot be empty.")
+    expanded = os.path.expandvars(os.path.expanduser(cleaned))
+    p = Path(expanded)
+    if p.exists() and p.is_file():
+        p = p.parent
+    elif not p.exists() and p.suffix.lower() in (".exe", ".cmd", ".bat", ".ps1", ".sh"):
+        p = p.parent
+    return str(p)
+
+
+def apply_extra_path_entries(entries: list[str]) -> None:
+    """Prepend user-configured PATH directories into this process's PATH (idempotent)."""
+    if not entries:
+        return
+    sep = os.pathsep
+    current_raw = os.environ.get("PATH", "")
+    current_parts = [p for p in current_raw.split(sep) if p.strip()]
+    seen = {_path_key(p) for p in current_parts}
+    to_prepend: list[str] = []
+    for entry in entries:
+        clean = (entry or "").strip()
+        if not clean:
+            continue
+        k = _path_key(clean)
+        if k not in seen:
+            seen.add(k)
+            to_prepend.append(clean)
+    if to_prepend:
+        os.environ["PATH"] = sep.join(to_prepend + current_parts)
+
+
+def get_user_path_entries() -> list[str]:
+    """Return user-level PATH entries (HKCU\\Environment\\Path on Windows, or process PATH)."""
+    sep = os.pathsep
+    if platform.system() == "Windows":
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment") as key:
+                val, _ = winreg.QueryValueEx(key, "Path")
+                if isinstance(val, str):
+                    return [p.strip() for p in val.split(";") if p.strip()]
+        except FileNotFoundError:
+            return []
+        except Exception:
+            pass
+    raw = os.environ.get("PATH", "")
+    return [p.strip() for p in raw.split(sep) if p.strip()]
+
+
+def _persist_os_path_entry(directory: str, remove: bool = False) -> Optional[str]:
+    """Add or remove a single directory from the OS user PATH without clobbering existing entries."""
+    sys_name = platform.system()
+    target_key = _path_key(directory)
+
+    if sys_name == "Windows":
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Environment",
+                0,
+                winreg.KEY_READ | winreg.KEY_SET_VALUE,
+            ) as reg_key:
+                try:
+                    existing_val, reg_type = winreg.QueryValueEx(reg_key, "Path")
+                    existing_str = existing_val if isinstance(existing_val, str) else ""
+                except FileNotFoundError:
+                    existing_str = ""
+                    reg_type = winreg.REG_EXPAND_SZ
+
+                parts = [p.strip() for p in existing_str.split(";") if p.strip()]
+                if remove:
+                    new_parts = [p for p in parts if _path_key(p) != target_key]
+                else:
+                    if any(_path_key(p) == target_key for p in parts):
+                        new_parts = parts
+                    else:
+                        new_parts = parts + [directory]
+
+                new_val = ";".join(new_parts)
+                write_type = (
+                    winreg.REG_EXPAND_SZ
+                    if reg_type not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ)
+                    else reg_type
+                )
+                winreg.SetValueEx(reg_key, "Path", 0, write_type, new_val)
+            _broadcast_windows_env_change()
+            return None
+        except Exception as exc:
+            return f"Windows Registry Path update failed: {exc}"
+
+    # macOS / Linux: manage an idempotent export line in ~/.zshrc and/or ~/.bashrc
+    marker = "# antigravity-studio-path"
+    export_line = f'export PATH="{directory}:$PATH" {marker}'
+    rc_files: list[Path] = []
+    if sys_name == "Darwin":
+        rc_files.append(Path.home() / ".zshrc")
+    else:
+        rc_files.append(Path.home() / ".bashrc")
+        if (Path.home() / ".zshrc").exists():
+            rc_files.append(Path.home() / ".zshrc")
+
+    warnings: list[str] = []
+    for rc in rc_files:
+        try:
+            existing_lines = (
+                rc.read_text(encoding="utf-8", errors="replace").splitlines()
+                if rc.exists()
+                else []
+            )
+            if remove:
+                filtered = [
+                    ln
+                    for ln in existing_lines
+                    if not (marker in ln and directory in ln)
+                ]
+                if filtered != existing_lines:
+                    rc.write_text("\n".join(filtered) + ("\n" if filtered else ""), encoding="utf-8")
+            else:
+                if not any(directory in ln and "PATH" in ln for ln in existing_lines):
+                    new_lines = existing_lines + ["", export_line] if existing_lines else [export_line]
+                    rc.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+        except Exception as exc:
+            warnings.append(f"{rc.name}: {exc}")
+
+    if sys_name == "Darwin":
+        try:
+            subprocess.run(
+                ["launchctl", "setenv", "PATH", os.environ.get("PATH", "")],
+                capture_output=True,
+                timeout=4,
+            )
+        except Exception:
+            pass
+
+    return "; ".join(warnings) if warnings else None
+
+
+def add_to_host_path(
+    raw_path: str,
+    existing_extra: list[str],
+    persist_os: bool = True,
+) -> tuple[str, list[str], list[str]]:
+    """Add a directory to process PATH, saved extra_path_entries, and OS user PATH."""
+    norm_dir = normalize_path_dir(raw_path)
+    target_key = _path_key(norm_dir)
+    new_extra = list(existing_extra or [])
+    if not any(_path_key(e) == target_key for e in new_extra):
+        new_extra.append(norm_dir)
+
+    apply_extra_path_entries([norm_dir])
+
+    warnings: list[str] = []
+    if not Path(norm_dir).exists():
+        warnings.append(f"Added to PATH, though folder does not exist yet: {norm_dir}")
+    if persist_os:
+        warn = _persist_os_path_entry(norm_dir, remove=False)
+        if warn:
+            warnings.append(warn)
+    return norm_dir, new_extra, warnings
+
+
+def remove_from_host_path(
+    raw_path: str,
+    existing_extra: list[str],
+    persist_os: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Remove a directory from saved extra_path_entries, process PATH, and OS user PATH."""
+    target_key = _path_key(raw_path)
+    new_extra = [e for e in (existing_extra or []) if _path_key(e) != target_key]
+
+    sep = os.pathsep
+    parts = [p for p in os.environ.get("PATH", "").split(sep) if p.strip()]
+    os.environ["PATH"] = sep.join(p for p in parts if _path_key(p) != target_key)
+
+    warnings: list[str] = []
+    if persist_os:
+        warn = _persist_os_path_entry(raw_path.strip(), remove=True)
+        if warn:
+            warnings.append(warn)
+    return new_extra, warnings
+
+
+def _candidate_agy_dirs() -> list[Path]:
+    """Return common installation directories where `agy` CLI may reside."""
+    home = Path.home()
+    dirs: list[Path] = [
+        home / ".antigravity" / "bin",
+        home / ".local" / "bin",
+        Path(sys.executable).resolve().parent,
+        Path(sys.executable).resolve().parent / "Scripts",
+    ]
+    if platform.system() == "Windows":
+        local_app = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
+        roaming_app = Path(os.environ.get("APPDATA", str(home / "AppData" / "Roaming")))
+        prog_files = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+        dirs.extend(
+            [
+                local_app / "Programs" / "Antigravity" / "bin",
+                local_app / "Programs" / "Antigravity" / "resources" / "app" / "bin",
+                local_app / "Antigravity" / "bin",
+                local_app / "Microsoft" / "WinGet" / "Links",
+                roaming_app / "npm",
+                prog_files / "Antigravity" / "bin",
+                home / ".cargo" / "bin",
+                home / "go" / "bin",
+            ]
+        )
+        # Also check per-user Python Scripts directories on Windows
+        py_roaming = roaming_app / "Python"
+        if py_roaming.exists():
+            for child in py_roaming.glob("Python*/Scripts"):
+                dirs.append(child)
+    else:
+        dirs.extend(
+            [
+                Path("/Applications/Antigravity.app/Contents/Resources/app/bin"),
+                Path("/usr/local/bin"),
+                Path("/opt/homebrew/bin"),
+                home / ".npm-global" / "bin",
+                home / ".cargo" / "bin",
+            ]
+        )
+    return dirs
+
+
+def detect_agy_cli(deep_scan: bool = False) -> dict[str, Any]:
+    """Check whether `agy` is on PATH and locate candidate install directories on the host."""
+    is_win = platform.system() == "Windows"
+    exe_names = ("agy.exe", "agy.cmd", "agy.bat", "agy") if is_win else ("agy",)
+
+    resolved = shutil.which("agy") or ""
+    if not resolved and is_win:
+        for nm in ("agy.exe", "agy.cmd", "agy.bat"):
+            found = shutil.which(nm)
+            if found:
+                resolved = found
+                break
+
+    candidates: list[dict[str, str]] = []
+    seen_dirs: set[str] = set()
+
+    def _record(exe_path: Path) -> None:
+        parent = str(exe_path.parent)
+        k = _path_key(parent)
+        if k not in seen_dirs:
+            seen_dirs.add(k)
+            candidates.append({"exe": str(exe_path), "dir": parent})
+
+    for d in _candidate_agy_dirs():
+        if not d.exists() or not d.is_dir():
+            continue
+        for nm in exe_names:
+            cand = d / nm
+            if cand.exists() and cand.is_file():
+                _record(cand)
+                break
+
+    if deep_scan and not candidates:
+        home = Path.home()
+        scan_roots: list[Path] = []
+        if is_win:
+            local_app = Path(os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local")))
+            roaming_app = Path(os.environ.get("APPDATA", str(home / "AppData" / "Roaming")))
+            scan_roots = [
+                local_app / "Programs",
+                local_app / "Antigravity",
+                roaming_app,
+                home / ".antigravity",
+            ]
+        else:
+            scan_roots = [
+                home / ".antigravity",
+                home / ".local",
+                Path("/Applications"),
+            ]
+
+        target_names = set(exe_names)
+        for root in scan_roots:
+            if not root.exists() or not root.is_dir():
+                continue
+            root_depth = len(root.parts)
+            for dirpath, dirnames, filenames in os.walk(root):
+                cur_depth = len(Path(dirpath).parts) - root_depth
+                if cur_depth >= 4:
+                    dirnames[:] = []
+                # Skip noisy caches/node_modules
+                dirnames[:] = [
+                    dn
+                    for dn in dirnames
+                    if dn.lower() not in ("node_modules", ".git", "cache", "caches", "temp", "tmp")
+                ]
+                for fn in filenames:
+                    if fn.lower() in target_names:
+                        _record(Path(dirpath) / fn)
+                        if len(candidates) >= 8:
+                            break
+                if len(candidates) >= 8:
+                    break
+
+    return {
+        "on_path": bool(resolved),
+        "resolved_path": resolved,
+        "candidates": candidates,
+        "platform": platform.system(),
+    }
+
+
+async def test_agy_cli() -> dict[str, Any]:
+    """Run `agy --version` on the host to verify PATH resolution works remotely."""
+    exe = shutil.which("agy") or (
+        shutil.which("agy.cmd") or shutil.which("agy.exe") if platform.system() == "Windows" else None
+    )
+    if not exe:
+        return {
+            "ok": False,
+            "executable": "",
+            "exit_code": 127,
+            "output": "`agy` is not currently on PATH. Use Scan or Add Folder to PATH above first.",
+        }
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            exe,
+            "--version",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            env=os.environ.copy(),
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+        out = (stdout or b"").decode("utf-8", errors="replace").strip()
+        return {
+            "ok": (proc.returncode or 0) == 0,
+            "executable": exe,
+            "exit_code": proc.returncode or 0,
+            "output": out or "(no output)",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "executable": exe,
+            "exit_code": 1,
+            "output": str(exc),
+        }
+

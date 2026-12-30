@@ -817,6 +817,51 @@
           </label>
         </section>
 
+        <!-- Host PATH & agy CLI Setup -->
+        <section class="stack-sm">
+          <div class="section-header" style="padding: 0">
+            <span class="section-label">Host PATH &amp; <code>agy</code> CLI Setup</span>
+          </div>
+          <p class="muted small-text" style="margin:0">
+            Remotely add <code>agy</code> (or any CLI tool folder) to your host's User <code>PATH</code> without fighting PowerShell commands. Changes take effect immediately in Studio's Terminal and persist to Windows Registry / shell profiles.
+          </p>
+
+          <div class="mcp-add-box stack-sm">
+            <div class="discover-row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px;">
+              <span id="agy-path-status" class="small-text">Checking <code>agy</code> on host…</span>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button id="btn-scan-agy" type="button" class="btn btn-secondary btn-sm">Scan Host for <code>agy</code></button>
+                <button id="btn-test-agy" type="button" class="btn btn-ghost btn-sm">Test <code>agy --version</code></button>
+              </div>
+            </div>
+            <div id="agy-candidates-list" class="stack-sm hidden"></div>
+            <div id="agy-test-output" class="muted small-text mono hidden"></div>
+          </div>
+
+          <div class="mcp-add-box stack-sm">
+            <strong class="small-text">Add Folder (or <code>agy.exe</code> path) to User PATH</strong>
+            <div class="discover-row">
+              <input
+                id="host-path-new-dir"
+                class="input mono"
+                type="text"
+                placeholder="e.g. C:\Users\You\.antigravity\bin or %LOCALAPPDATA%\Programs\Antigravity\bin"
+                style="flex:1; min-width:180px"
+              />
+              <button id="btn-add-host-path" type="button" class="btn btn-primary btn-sm">Add to PATH</button>
+            </div>
+            <label class="checkbox-row" style="margin:0">
+              <input id="host-path-persist-os" type="checkbox" checked />
+              <span>Persist to OS User PATH (Windows Registry <code>HKCU\Environment\Path</code> / macOS &amp; Linux profile)</span>
+            </label>
+            <div id="host-path-extra-list" class="stack-sm"></div>
+            <details>
+              <summary class="muted small-text" style="cursor:pointer">Inspect current OS User PATH entries</summary>
+              <pre id="host-path-user-entries" class="setup-job-logs mono" style="margin-top:6px; max-height:130px"></pre>
+            </details>
+          </div>
+        </section>
+
         <!-- Host Environment & Ollama Tuning -->
         <section class="stack-sm">
           <span class="section-label">Host Environment &amp; Ollama Settings</span>
