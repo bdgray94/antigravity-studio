@@ -181,17 +181,29 @@
       </footer>
     </main>
 
-    <!-- Right Inspector Pane: Files, Git & Terminal -->
-    <aside id="inspector-pane" class="pane inspector-pane" aria-label="Workspace Files, Git, and Terminal">
+    <!-- Right Inspector Pane: Files, Review, Git & Terminal -->
+    <aside id="inspector-pane" class="pane inspector-pane" aria-label="Workspace Files, Review, Git, and Terminal">
       <div class="pane-header inspector-tabs">
         <div class="tab-group" role="tablist">
           <button class="tab-btn active" data-inspector-tab="files" role="tab" aria-selected="true">Files</button>
+          <button class="tab-btn" data-inspector-tab="review" role="tab" aria-selected="false">
+            Review <span id="review-tab-badge" class="tab-badge hidden">0</span>
+          </button>
           <button class="tab-btn" data-inspector-tab="git" role="tab" aria-selected="false">Git</button>
           <button class="tab-btn" data-inspector-tab="terminal" role="tab" aria-selected="false">Terminal</button>
         </div>
         <button id="btn-refresh-inspector" class="icon-btn" title="Refresh workspace" aria-label="Refresh">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M16 10a6 6 0 10-1.6 4.1M16 10V6m0 4h-4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
+      </div>
+
+      <!-- Library Auto-Setup Banner (shown when installing common libraries) -->
+      <div id="setup-job-banner" class="setup-job-banner hidden">
+        <div class="setup-job-header">
+          <span id="setup-job-title">Installing common libraries…</span>
+          <button id="btn-setup-job-dismiss" type="button" class="icon-btn" title="Dismiss" aria-label="Dismiss">✕</button>
+        </div>
+        <pre id="setup-job-logs" class="setup-job-logs mono"></pre>
       </div>
 
       <!-- Files View -->
@@ -209,6 +221,34 @@
             </div>
           </div>
           <textarea id="file-editor" class="file-editor" spellcheck="false"></textarea>
+        </div>
+      </div>
+
+      <!-- Review View (Agent & Workspace File Changes) -->
+      <div id="inspector-review-view" class="inspector-body review-view hidden">
+        <div id="review-list-pane" class="review-list-pane">
+          <div class="review-toolbar">
+            <div id="review-summary-stats" class="review-summary-stats muted small-text">No changes</div>
+            <div class="review-filter-group">
+              <button type="button" class="review-filter-btn active" data-review-filter="all">All</button>
+              <button type="button" class="review-filter-btn" data-review-filter="agent">Agent</button>
+            </div>
+          </div>
+          <div id="review-file-list" class="review-file-list"></div>
+        </div>
+        <div id="review-diff-pane" class="review-diff-pane hidden">
+          <div class="file-viewer-bar">
+            <button id="btn-review-back" class="icon-btn" title="Back to changed files" aria-label="Back">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12.5 5L7.5 10l5 5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <span id="review-diff-filename" class="viewer-filename mono">file.py</span>
+            <div class="viewer-actions">
+              <button id="btn-review-open-editor" type="button" class="btn btn-ghost btn-xs" title="Open in editor">Edit</button>
+              <button id="btn-review-ask-agent" type="button" class="btn btn-ghost btn-xs" title="Ask agent about this file">@Ask</button>
+              <button id="btn-review-revert" type="button" class="btn btn-danger btn-xs" title="Revert changes to this file">Revert</button>
+            </div>
+          </div>
+          <div id="review-diff-body" class="review-diff-body mono"></div>
         </div>
       </div>
 
@@ -310,6 +350,10 @@
           <input id="project-create-missing" type="checkbox" checked />
           <span>Create folder if it does not exist yet</span>
         </label>
+        <label class="checkbox-row">
+          <input id="project-install-libraries" type="checkbox" checked />
+          <span id="project-install-libraries-label">Auto-install configured common libraries</span>
+        </label>
         <p id="project-form-error" class="error-text hidden"></p>
         <div class="modal-actions">
           <button type="button" class="btn btn-ghost" data-close-modal="project-modal">Cancel</button>
@@ -372,6 +416,200 @@
           <div id="ollama-runtime-status" class="muted small-text hidden"></div>
         </section>
 
+        <!-- Model Generation Parameters (Temperature, Top P, Top K, etc.) -->
+        <section class="stack-sm">
+          <div class="section-header" style="padding: 0">
+            <span class="section-label">Model Generation Parameters</span>
+          </div>
+          <p class="muted small-text" style="margin:0">
+            Leave blank to use the model's built-in default. Any set values are injected live via Studio's local proxy and included in generated Ollama Modelfiles.
+          </p>
+          <div class="chip-list">
+            <button type="button" class="model-chip param-preset-btn" data-param-preset="default">Model Default</button>
+            <button type="button" class="model-chip param-preset-btn" data-param-preset="coding">Deterministic Coding (0.2)</button>
+            <button type="button" class="model-chip param-preset-btn" data-param-preset="balanced">Balanced (0.6)</button>
+            <button type="button" class="model-chip param-preset-btn" data-param-preset="creative">Creative (1.0)</button>
+          </div>
+          <div class="profile-grid">
+            <div class="field">
+              <label for="param-temperature">Temperature (0.0 – 2.0) <span id="param-temperature-val" class="mono muted">default</span></label>
+              <div class="slider-row">
+                <input id="param-temperature-range" type="range" min="0" max="2" step="0.05" value="0.6" />
+                <input id="param-temperature" class="input mono input-sm" type="number" min="0" max="2" step="0.05" placeholder="default" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="param-top-p">Top P (0.0 – 1.0)</label>
+              <div class="slider-row">
+                <input id="param-top-p-range" type="range" min="0" max="1" step="0.05" value="0.95" />
+                <input id="param-top-p" class="input mono input-sm" type="number" min="0" max="1" step="0.05" placeholder="default" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="param-top-k">Top K (1 – 200)</label>
+              <input id="param-top-k" class="input mono" type="number" min="1" max="200" step="1" placeholder="e.g. 40 or 64" />
+            </div>
+            <div class="field">
+              <label for="param-repeat-penalty">Repeat Penalty (0.8 – 2.0)</label>
+              <input id="param-repeat-penalty" class="input mono" type="number" min="0.8" max="2.0" step="0.05" placeholder="e.g. 1.05 or 1.1" />
+            </div>
+            <div class="field">
+              <label for="param-min-p">Min P (0.0 – 1.0)</label>
+              <input id="param-min-p" class="input mono" type="number" min="0" max="1" step="0.01" placeholder="e.g. 0.05" />
+            </div>
+            <div class="field">
+              <label for="param-max-tokens">Max Output Tokens (<code>num_predict</code>)</label>
+              <input id="param-max-tokens" class="input mono" type="number" min="128" max="65536" step="256" placeholder="e.g. 4096" />
+            </div>
+            <div class="field">
+              <label for="param-num-ctx">Context Override (<code>num_ctx</code>)</label>
+              <input id="param-num-ctx" class="input mono" type="number" min="2048" max="131072" step="1024" placeholder="e.g. 32768" />
+            </div>
+            <div class="field">
+              <label for="param-seed">Seed (reproducibility)</label>
+              <input id="param-seed" class="input mono" type="number" step="1" placeholder="random" />
+            </div>
+            <div class="field">
+              <label for="param-presence-penalty">Presence Penalty (-2.0 – 2.0)</label>
+              <input id="param-presence-penalty" class="input mono" type="number" min="-2" max="2" step="0.1" placeholder="0.0" />
+            </div>
+            <div class="field">
+              <label for="param-frequency-penalty">Frequency Penalty (-2.0 – 2.0)</label>
+              <input id="param-frequency-penalty" class="input mono" type="number" min="-2" max="2" step="0.1" placeholder="0.0" />
+            </div>
+          </div>
+        </section>
+
+        <!-- System Prompt, General Memories & Ollama Modelfile -->
+        <section class="stack-sm">
+          <div class="section-header" style="padding: 0">
+            <span class="section-label">System Prompt, General Memories &amp; Modelfile</span>
+          </div>
+          <div class="field">
+            <div class="field-header-row">
+              <label for="setting-system-instructions">System Prompt / Instructions</label>
+              <select id="system-prompt-preset" class="input input-xs" style="width:auto">
+                <option value="">Load Preset…</option>
+                <option value="default">Default Pragmatic Engineer</option>
+                <option value="concise">Concise Pair Programmer</option>
+                <option value="reviewer">Strict Code Reviewer</option>
+                <option value="architect">Architect &amp; Planner</option>
+                <option value="teacher">Patient Explainer / Mentor</option>
+              </select>
+            </div>
+            <textarea id="setting-system-instructions" class="input" rows="4"></textarea>
+          </div>
+          <div class="field">
+            <label for="setting-global-memory">General / Global Memories (carries across ALL projects)</label>
+            <textarea
+              id="setting-global-memory"
+              class="input mono"
+              rows="4"
+              maxlength="4000"
+              placeholder="e.g. Prefer TypeScript + Tailwind for web apps, pytest for Python, concise explanations, Windows 11 + MacBook Air workflow…"
+            ></textarea>
+          </div>
+          <label class="checkbox-row">
+            <input id="setting-cross-project-context" type="checkbox" checked />
+            <span>Enable Cross-Project Context (let the agent reference memories &amp; files from your other Studio projects)</span>
+          </label>
+
+          <!-- Ollama Modelfile Studio -->
+          <details class="modelfile-box">
+            <summary class="modelfile-summary">Ollama Modelfile Builder (Bake System Prompt &amp; Parameters into a Custom Model)</summary>
+            <div class="stack-sm" style="margin-top: 10px;">
+              <div class="discover-row">
+                <input id="modelfile-model-name" class="input mono" type="text" placeholder="gemma4-studio:custom" style="flex:1; min-width:160px" />
+                <button id="btn-generate-modelfile" type="button" class="btn btn-secondary btn-sm">Generate from Settings</button>
+                <button id="btn-copy-modelfile" type="button" class="btn btn-ghost btn-sm">Copy</button>
+              </div>
+              <textarea id="setting-custom-modelfile" class="input mono" rows="8" placeholder="Click 'Generate from Settings' to build an Ollama Modelfile…"></textarea>
+              <label class="checkbox-row">
+                <input id="modelfile-activate-after" type="checkbox" checked />
+                <span>Switch active profile to this custom model after building</span>
+              </label>
+              <div class="discover-row">
+                <button id="btn-build-modelfile" type="button" class="btn btn-primary btn-sm">Build Custom Model in Ollama</button>
+                <span id="modelfile-status" class="muted small-text"></span>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <!-- Common Libraries & New Project Auto-Setup -->
+        <section class="stack-sm">
+          <div class="section-header" style="padding: 0">
+            <span class="section-label">Common Libraries &amp; New Project Auto-Setup</span>
+          </div>
+          <p class="muted small-text" style="margin:0">
+            Configure packages that automatically install whenever you create a new project folder (or run on demand for any project).
+          </p>
+          <label class="checkbox-row">
+            <input id="lib-auto-install" type="checkbox" checked />
+            <span>Auto-install configured libraries when creating a new project folder</span>
+          </label>
+
+          <!-- Python Packages -->
+          <div class="mcp-add-box stack-sm">
+            <div class="field-header-row">
+              <strong class="small-text">Python Packages (<code>pip</code>)</strong>
+              <label class="checkbox-row" style="margin:0; font-size:12px">
+                <input id="lib-python-venv" type="checkbox" checked />
+                <span>Create <code>.venv</code></span>
+              </label>
+            </div>
+            <div id="lib-python-chips" class="chip-list"></div>
+            <div class="discover-row">
+              <input id="lib-python-input" class="input mono" type="text" placeholder="Add pip packages (space/comma separated, e.g. pytest ruff httpx)" style="flex:1" />
+              <button id="btn-add-python-lib" type="button" class="btn btn-secondary btn-sm">Add</button>
+            </div>
+            <div class="chip-list">
+              <span class="muted small-text" style="align-self:center">Quick add:</span>
+              <button type="button" class="model-chip quick-py-lib" data-pkg="pytest">+ pytest</button>
+              <button type="button" class="model-chip quick-py-lib" data-pkg="ruff">+ ruff</button>
+              <button type="button" class="model-chip quick-py-lib" data-pkg="httpx">+ httpx</button>
+              <button type="button" class="model-chip quick-py-lib" data-pkg="pydantic">+ pydantic</button>
+              <button type="button" class="model-chip quick-py-lib" data-pkg="fastapi">+ fastapi</button>
+              <button type="button" class="model-chip quick-py-lib" data-pkg="requests">+ requests</button>
+            </div>
+          </div>
+
+          <!-- Node Packages -->
+          <div class="mcp-add-box stack-sm">
+            <div class="field-header-row">
+              <strong class="small-text">Node.js Packages (<code>npm</code>)</strong>
+              <label class="checkbox-row" style="margin:0; font-size:12px">
+                <input id="lib-node-init" type="checkbox" checked />
+                <span>Run <code>npm init -y</code> if missing</span>
+              </label>
+            </div>
+            <div id="lib-node-chips" class="chip-list"></div>
+            <div class="discover-row">
+              <input id="lib-node-input" class="input mono" type="text" placeholder="Add npm packages (e.g. typescript prettier eslint)" style="flex:1" />
+              <button id="btn-add-node-lib" type="button" class="btn btn-secondary btn-sm">Add</button>
+            </div>
+            <div class="chip-list">
+              <span class="muted small-text" style="align-self:center">Quick add:</span>
+              <button type="button" class="model-chip quick-node-lib" data-pkg="typescript">+ typescript</button>
+              <button type="button" class="model-chip quick-node-lib" data-pkg="vite">+ vite</button>
+              <button type="button" class="model-chip quick-node-lib" data-pkg="tailwindcss">+ tailwindcss</button>
+              <button type="button" class="model-chip quick-node-lib" data-pkg="eslint">+ eslint</button>
+              <button type="button" class="model-chip quick-node-lib" data-pkg="prettier">+ prettier</button>
+              <button type="button" class="model-chip quick-node-lib" data-pkg="vitest">+ vitest</button>
+            </div>
+          </div>
+
+          <!-- Custom Setup Commands -->
+          <div class="field">
+            <label for="lib-custom-commands">Custom New-Project Setup Commands (one per line, e.g. <code>git init</code>)</label>
+            <textarea id="lib-custom-commands" class="input mono" rows="2" placeholder="git init"></textarea>
+          </div>
+          <div class="discover-row">
+            <button id="btn-run-setup-now" type="button" class="btn btn-secondary btn-sm">Install in Active Project Now</button>
+            <span id="lib-setup-status" class="muted small-text"></span>
+          </div>
+        </section>
+
         <!-- Agent Safety, Compaction & Tools -->
         <section class="stack-sm">
           <span class="section-label">Antigravity SDK Policies, Compaction &amp; Tools</span>
@@ -405,10 +643,6 @@
             <input id="setting-demo-mode" type="checkbox" />
             <span>Preview / Demo Mode (simulate responses when Ollama/MLX is offline)</span>
           </label>
-          <div class="field">
-            <label for="setting-system-instructions">System Instructions</label>
-            <textarea id="setting-system-instructions" class="input" rows="3"></textarea>
-          </div>
         </section>
 
         <!-- MCP Servers -->
@@ -577,31 +811,69 @@
     </div>
   </div>
 
-  <!-- Project Memory Modal -->
+  <!-- Memory Hub Modal (Project Memory, Global Memory & Cross-Project Context) -->
   <div id="memory-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="memory-modal-title">
     <div class="modal-card modal-lg">
       <div class="modal-header">
-        <h2 id="memory-modal-title">Project Memory</h2>
+        <h2 id="memory-modal-title">Memory Hub</h2>
         <button class="icon-btn modal-close" data-close-modal="memory-modal" aria-label="Close">✕</button>
       </div>
+      <div class="memory-hub-tabs">
+        <button type="button" class="tab-btn active" data-memory-tab="project">Project Memory</button>
+        <button type="button" class="tab-btn" data-memory-tab="global">Global Memory</button>
+        <button type="button" class="tab-btn" data-memory-tab="cross">Cross-Project</button>
+      </div>
       <div class="modal-body stack-md">
-        <p class="muted small-text">
-          Shared automatically across every session in <strong id="memory-modal-project">this project</strong> (capped at ~1,000 tokens so it never bloats local context). Stored in Studio's database—not added to Git.
-        </p>
-        <div class="field">
-          <label for="memory-textarea">Remembered Context, Decisions &amp; Next Steps</label>
-          <textarea
-            id="memory-textarea"
-            class="textarea mono"
-            rows="12"
-            maxlength="4000"
-            placeholder="No project memory saved yet. Tap 'Save & Continue in New Session' anytime to summarize your current session here, or type persistent notes manually."
-          ></textarea>
-          <span id="memory-char-count" class="muted small-text mono">0 / 4,000 chars (~0 tok)</span>
+        <!-- Project Memory Tab -->
+        <div id="memory-tab-project" class="stack-md">
+          <p class="muted small-text" style="margin:0">
+            Shared automatically across every session in <strong id="memory-modal-project">this project</strong> (capped at ~1,000 tokens). Stored in Studio's database—not added to Git.
+          </p>
+          <div class="field">
+            <label for="memory-textarea">Remembered Context, Decisions &amp; Next Steps</label>
+            <textarea
+              id="memory-textarea"
+              class="textarea mono"
+              rows="11"
+              maxlength="4000"
+              placeholder="No project memory saved yet. Tap 'Summarize Session → New Session' anytime to summarize your current session here, or type persistent notes manually."
+            ></textarea>
+            <span id="memory-char-count" class="muted small-text mono">0 / 4,000 chars (~0 tok)</span>
+          </div>
+        </div>
+
+        <!-- Global Memory Tab -->
+        <div id="memory-tab-global" class="stack-md hidden">
+          <p class="muted small-text" style="margin:0">
+            <strong>Global / General Memories</strong> apply to <em>every</em> project and session — great for coding style preferences, favorite libraries, hardware notes, and personal conventions.
+          </p>
+          <div class="field">
+            <label for="global-memory-textarea">General Memories &amp; Model Fine-Tuning Notes</label>
+            <textarea
+              id="global-memory-textarea"
+              class="textarea mono"
+              rows="11"
+              maxlength="4000"
+              placeholder="e.g. Always use TypeScript strict mode. Prefer FastAPI + pytest for Python backends. Keep explanations concise and show exact commands."
+            ></textarea>
+            <span id="global-memory-char-count" class="muted small-text mono">0 / 4,000 chars (~0 tok)</span>
+          </div>
+        </div>
+
+        <!-- Cross-Project Context Tab -->
+        <div id="memory-tab-cross" class="stack-md hidden">
+          <p class="muted small-text" style="margin:0">
+            When enabled, the agent sees a compact index of your other Studio projects and can read their saved memories or peek at their files when you reference them in chat.
+          </p>
+          <label class="checkbox-row">
+            <input id="memory-cross-project-toggle" type="checkbox" checked />
+            <span>Enable Cross-Project Context Carry-Over</span>
+          </label>
+          <div id="cross-project-list" class="stack-sm"></div>
         </div>
       </div>
       <div class="modal-actions" style="justify-content: space-between; flex-wrap: wrap; gap: 8px;">
-        <button id="btn-memory-clear" type="button" class="btn btn-ghost btn-sm">Clear</button>
+        <button id="btn-memory-clear" type="button" class="btn btn-ghost btn-sm">Clear Current Tab</button>
         <div style="display: flex; gap: 8px; flex-wrap: wrap;">
           <button id="btn-memory-handoff" type="button" class="btn btn-secondary btn-sm">Summarize Session → New Session</button>
           <button id="btn-memory-save" type="button" class="btn btn-primary btn-sm">Save Memory</button>

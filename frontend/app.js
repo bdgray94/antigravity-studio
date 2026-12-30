@@ -39,6 +39,19 @@ const state = {
   termEscCarry: "",
   termPendingCR: false,
   rebootInProgress: false,
+  reviewFilter: "all",
+  reviewData: null,
+  reviewOpenPath: null,
+  memoryTab: "project",
+  setupPollTimer: null,
+  commonLibrariesDraft: {
+    auto_install_on_new_project: true,
+    python_create_venv: true,
+    python_packages: [],
+    node_init_package_json: true,
+    node_packages: [],
+    custom_setup_commands: [],
+  },
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -482,6 +495,7 @@ function renderProjects() {
 
 async function selectProject(projectId) {
   state.activeProjectId = projectId;
+  state.reviewOpenPath = null;
   localStorage.setItem("ag_active_project", projectId);
   const proj = state.projects.find((p) => p.id === projectId);
   $("#active-project-name").textContent = proj ? proj.name : "Workspace";
@@ -498,41 +512,113 @@ async function selectProject(projectId) {
   }
   renderSessions();
   await selectSession(state.sessions[0].id);
-  await Promise.all([refreshFileTree(), refreshGitView()]);
+  await Promise.all([refreshFileTree(), refreshGitView(), refreshReviewView()]);
+  checkProjectSetupStatus(projectId);
 }
 
 function updateMemoryButtonIndicator() {
   const btn = $("#btn-project-memory");
   if (!btn) return;
   const proj = state.projects.find((p) => p.id === state.activeProjectId);
-  const hasMemory = Boolean(proj && proj.memory && proj.memory.trim());
-  btn.classList.toggle("notify-on", hasMemory);
-  btn.title = hasMemory
-    ? "Project Memory active (click to view or edit)"
-    : "Project Memory (empty — click to add notes or summarize a session)";
+  const hasProjMemory = Boolean(proj && proj.memory && proj.memory.trim());
+  const hasGlobalMemory = Boolean(state.settings?.global_memory && state.settings.global_memory.trim());
+  btn.classList.toggle("notify-on", hasProjMemory || hasGlobalMemory);
+  btn.title =
+    hasProjMemory || hasGlobalMemory
+      ? "Memory Hub (active memories — click to view or edit)"
+      : "Memory Hub (Project, Global & Cross-Project memories)";
 }
 
 function updateMemoryCharCount() {
   const ta = $("#memory-textarea");
   const counter = $("#memory-char-count");
-  if (!ta || !counter) return;
-  const len = ta.value.length;
-  const estTok = Math.round(len / 4);
-  counter.textContent = `${len.toLocaleString()} / 4,000 chars (~${estTok.toLocaleString()} tok)`;
+  if (ta && counter) {
+    const len = ta.value.length;
+    const estTok = Math.round(len / 4);
+    counter.textContent = `${len.toLocaleString()} / 4,000 chars (~${estTok.toLocaleString()} tok)`;
+  }
+  const gta = $("#global-memory-textarea");
+  const gcounter = $("#global-memory-char-count");
+  if (gta && gcounter) {
+    const glen = gta.value.length;
+    const gestTok = Math.round(glen / 4);
+    gcounter.textContent = `${glen.toLocaleString()} / 4,000 chars (~${gestTok.toLocaleString()} tok)`;
+  }
 }
 
-async function openMemoryModal() {
+function switchMemoryTab(tab) {
+  state.memoryTab = tab;
+  $$("[data-memory-tab]").forEach((btn) =>
+    btn.classList.toggle("active", btn.dataset.memoryTab === tab)
+  );
+  $("#memory-tab-project")?.classList.toggle("hidden", tab !== "project");
+  $("#memory-tab-global")?.classList.toggle("hidden", tab !== "global");
+  $("#memory-tab-cross")?.classList.toggle("hidden", tab !== "cross");
+  const clearBtn = $("#btn-memory-clear");
+  if (clearBtn) clearBtn.classList.toggle("hidden", tab === "cross");
+  const handoffBtn = $("#btn-memory-handoff");
+  if (handoffBtn) handoffBtn.classList.toggle("hidden", tab !== "project");
+}
+
+function renderCrossProjectList() {
+  const list = $("#cross-project-list");
+  if (!list) return;
+  list.innerHTML = "";
+  const others = (state.projects || []).filter((p) => p.id !== state.activeProjectId);
+  if (!others.length) {
+    list.innerHTML = `<p class="muted small-text" style="margin:0">No other projects registered yet. Open another folder to share context across projects.</p>`;
+    return;
+  }
+  for (const p of others) {
+    const card = document.createElement("div");
+    card.className = "cross-project-card";
+    const memPreview = (p.memory || "").trim() || "(No saved memory yet)";
+    card.innerHTML = `
+      <div class="cross-project-head">
+        <div>
+          <strong style="font-size:13px">${escapeHtml(p.name)}</strong>
+          <div class="muted small-text mono">${escapeHtml(p.path)}</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs">Open</button>
+      </div>
+      <div class="cross-project-mem">${escapeHtml(memPreview)}</div>
+    `;
+    card.querySelector("button").addEventListener("click", () => {
+      $("#memory-modal").classList.add("hidden");
+      selectProject(p.id);
+    });
+    list.appendChild(card);
+  }
+}
+
+async function openMemoryModal(initialTab = "project") {
   if (!state.activeProjectId) return;
   const proj = state.projects.find((p) => p.id === state.activeProjectId);
   $("#memory-modal-project").textContent = proj ? proj.name : "this project";
+  switchMemoryTab(initialTab);
+
   try {
-    const data = await apiFetch(`/api/projects/${state.activeProjectId}/memory`);
-    if (proj) proj.memory = data.memory || "";
-    $("#memory-textarea").value = data.memory || "";
+    const [projMem, globalMem, freshProjects] = await Promise.all([
+      apiFetch(`/api/projects/${state.activeProjectId}/memory`),
+      apiFetch("/api/memory/global"),
+      apiFetch("/api/projects"),
+    ]);
+    state.projects = freshProjects;
+    if (proj) proj.memory = projMem.memory || "";
+    $("#memory-textarea").value = projMem.memory || "";
+    $("#global-memory-textarea").value = globalMem.global_memory || "";
+    $("#memory-cross-project-toggle").checked = globalMem.enable_cross_project_context !== false;
+    if (state.settings) {
+      state.settings.global_memory = globalMem.global_memory || "";
+      state.settings.enable_cross_project_context = globalMem.enable_cross_project_context !== false;
+    }
   } catch (err) {
     $("#memory-textarea").value = proj?.memory || "";
+    $("#global-memory-textarea").value = state.settings?.global_memory || "";
+    $("#memory-cross-project-toggle").checked = state.settings?.enable_cross_project_context !== false;
     showToast(`Could not load memory: ${err.message}`);
   }
+  renderCrossProjectList();
   updateMemoryCharCount();
   updateMemoryButtonIndicator();
   $("#memory-modal").classList.remove("hidden");
@@ -546,6 +632,22 @@ async function saveProjectMemory(newText) {
   });
   const proj = state.projects.find((p) => p.id === state.activeProjectId);
   if (proj) proj.memory = data.memory || "";
+  updateMemoryButtonIndicator();
+  return data;
+}
+
+async function saveGlobalMemory(newText, enableCrossProject) {
+  const payload = {};
+  if (newText !== undefined) payload.global_memory = newText;
+  if (enableCrossProject !== undefined) payload.enable_cross_project_context = enableCrossProject;
+  const data = await apiFetch("/api/memory/global", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+  if (state.settings) {
+    state.settings.global_memory = data.global_memory || "";
+    state.settings.enable_cross_project_context = data.enable_cross_project_context !== false;
+  }
   updateMemoryButtonIndicator();
   return data;
 }
@@ -696,6 +798,7 @@ function applySessionSnapshot(data, { isResync = false } = {}) {
   if (isResync && state.messages.length > prevCount) {
     refreshFileTree();
     refreshGitView();
+    refreshReviewView();
   }
 }
 
@@ -908,6 +1011,7 @@ function handleWsEvent(ev) {
       scheduleStreamRender();
       refreshFileTree();
       refreshGitView();
+      refreshReviewView();
       break;
     }
     case "text_delta": {
@@ -962,6 +1066,7 @@ function handleWsEvent(ev) {
       renderMessages();
       refreshFileTree();
       refreshGitView();
+      refreshReviewView();
       if (state.settings?.notify_on_complete !== false) {
         const snippet = (ev.message?.content || "Response ready").replace(/[#*`]/g, "").trim();
         notifyUser("Response Ready", snippet);
@@ -1533,7 +1638,366 @@ async function refreshGitView() {
   } catch {}
 }
 
-/* ---------- Settings & Connect Modals ---------- */
+/* ---------- Review Tab (Agent File Changes & Colorized Diff) ---------- */
+
+function formatColorizedDiffHtml(diffText) {
+  const text = String(diffText || "");
+  if (!text.trim()) {
+    return `<div class="muted small-text" style="padding:12px">No diff content available for this file.</div>`;
+  }
+  return text
+    .split("\n")
+    .map((line) => {
+      let cls = "diff-line";
+      if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ") || line.startsWith("index ")) {
+        cls += " diff-meta";
+      } else if (line.startsWith("@@")) {
+        cls += " diff-hunk";
+      } else if (line.startsWith("+")) {
+        cls += " diff-add";
+      } else if (line.startsWith("-")) {
+        cls += " diff-del";
+      }
+      return `<span class="${cls}">${escapeHtml(line || " ")}</span>`;
+    })
+    .join("");
+}
+
+function renderReviewList() {
+  const data = state.reviewData;
+  const listEl = $("#review-file-list");
+  const statsEl = $("#review-summary-stats");
+  const badgeEl = $("#review-tab-badge");
+  if (!listEl || !statsEl) return;
+
+  const allFiles = (data && Array.isArray(data.files)) ? data.files : [];
+  if (badgeEl) {
+    badgeEl.textContent = String(allFiles.length);
+    badgeEl.classList.toggle("hidden", allFiles.length === 0);
+  }
+
+  const filtered =
+    state.reviewFilter === "agent"
+      ? allFiles.filter((f) => f.agent_touched)
+      : allFiles;
+
+  if (!allFiles.length) {
+    statsEl.textContent = data && !data.is_git ? "No agent edits yet" : "Working tree clean";
+  } else {
+    statsEl.innerHTML =
+      `<span>${allFiles.length} file${allFiles.length === 1 ? "" : "s"}</span>` +
+      `<span class="stat-add">+${data.total_additions || 0}</span>` +
+      `<span class="stat-del">-${data.total_deletions || 0}</span>`;
+  }
+
+  listEl.innerHTML = "";
+  if (!filtered.length) {
+    const emptyMsg =
+      state.reviewFilter === "agent"
+        ? "No files modified by the agent in this session yet."
+        : "No file changes detected in this workspace.";
+    listEl.innerHTML = `<p class="muted small-text" style="padding:12px">${emptyMsg}</p>`;
+    return;
+  }
+
+  for (const file of filtered) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "review-file-item";
+    const statusCls = `status-${escapeHtml(file.status || "M")}`;
+    const agentBadge = file.agent_touched
+      ? `<span class="review-agent-tag" title="Modified by agent (${escapeHtml(file.agent_action || "edit")})">Agent</span>`
+      : "";
+    btn.innerHTML = `
+      <div class="review-file-left">
+        <span class="review-status-pill ${statusCls}" title="${escapeHtml(file.status_label || "")}">${escapeHtml(file.status || "M")}</span>
+        <span class="review-file-path" title="${escapeHtml(file.path)}">${escapeHtml(file.path)}</span>
+        ${agentBadge}
+      </div>
+      <div class="review-file-stats">
+        ${file.additions ? `<span class="stat-add">+${file.additions}</span>` : ""}
+        ${file.deletions ? `<span class="stat-del">-${file.deletions}</span>` : ""}
+      </div>
+    `;
+    btn.addEventListener("click", () => openReviewDiff(file.path));
+    listEl.appendChild(btn);
+  }
+}
+
+async function refreshReviewView() {
+  if (!state.activeProjectId) return;
+  try {
+    const qs = state.activeSessionId
+      ? `?session_id=${encodeURIComponent(state.activeSessionId)}`
+      : "";
+    state.reviewData = await apiFetch(`/api/projects/${state.activeProjectId}/review${qs}`);
+    renderReviewList();
+    if (state.reviewOpenPath) {
+      const stillPresent = (state.reviewData.files || []).some(
+        (f) => f.path === state.reviewOpenPath
+      );
+      if (stillPresent) {
+        await openReviewDiff(state.reviewOpenPath, { silent: true });
+      } else {
+        closeReviewDiff();
+      }
+    }
+  } catch {}
+}
+
+async function openReviewDiff(relPath, { silent = false } = {}) {
+  if (!state.activeProjectId || !relPath) return;
+  try {
+    const data = await apiFetch(
+      `/api/projects/${state.activeProjectId}/review/diff?path=${encodeURIComponent(relPath)}`
+    );
+    state.reviewOpenPath = data.path;
+    $("#review-diff-filename").textContent = data.path;
+    $("#review-diff-body").innerHTML = formatColorizedDiffHtml(data.diff);
+    $("#btn-review-revert").classList.toggle("hidden", !data.is_git);
+    $("#review-list-pane").classList.add("hidden");
+    $("#review-diff-pane").classList.remove("hidden");
+  } catch (err) {
+    if (!silent) showToast(err.message);
+  }
+}
+
+function closeReviewDiff() {
+  state.reviewOpenPath = null;
+  $("#review-diff-pane")?.classList.add("hidden");
+  $("#review-list-pane")?.classList.remove("hidden");
+}
+
+/* ---------- Project Common Library Setup Poller ---------- */
+
+function stopSetupJobPolling() {
+  if (state.setupPollTimer) {
+    clearTimeout(state.setupPollTimer);
+    state.setupPollTimer = null;
+  }
+}
+
+function renderSetupJobBanner(job) {
+  const banner = $("#setup-job-banner");
+  const titleEl = $("#setup-job-title");
+  const logsEl = $("#setup-job-logs");
+  if (!banner || !titleEl || !logsEl) return;
+
+  if (!job || job.status === "idle") {
+    banner.classList.add("hidden");
+    return;
+  }
+  banner.classList.remove("hidden");
+  if (job.status === "running") {
+    const activeStep = (job.steps || []).slice(-1)[0];
+    titleEl.textContent = activeStep
+      ? `Installing libraries: ${activeStep.label}…`
+      : "Installing common libraries…";
+  } else if (job.status === "completed") {
+    titleEl.textContent = "Common libraries installed ✓";
+  } else {
+    titleEl.textContent = `Library setup finished with error`;
+  }
+  logsEl.textContent = job.logs || "";
+  logsEl.scrollTop = logsEl.scrollHeight;
+}
+
+async function checkProjectSetupStatus(projectId) {
+  stopSetupJobPolling();
+  if (!projectId) return;
+  try {
+    const job = await apiFetch(`/api/projects/${projectId}/setup-status`);
+    if (state.activeProjectId !== projectId) return;
+    if (job.status === "running") {
+      renderSetupJobBanner(job);
+      state.setupPollTimer = setTimeout(() => checkProjectSetupStatus(projectId), 1500);
+    } else if (job.status === "completed" || job.status === "error") {
+      renderSetupJobBanner(job);
+      refreshFileTree();
+    } else {
+      $("#setup-job-banner")?.classList.add("hidden");
+    }
+  } catch {}
+}
+
+/* ---------- Settings, Model Tuning, Modelfile & Common Libraries ---------- */
+
+const SYSTEM_PROMPT_PRESETS = {
+  default:
+    "You are a focused, pragmatic software engineering assistant working inside the user's local project workspace. Keep explanations clear and concise, inspect relevant files incrementally (start with top-level structure, skip node_modules, .venv, build outputs, and lockfiles, and read targeted ranges instead of dumping entire directories), and verify your changes when appropriate.",
+  concise:
+    "You are a fast, concise pair programmer. Prefer direct code edits and exact shell commands over lengthy prose. Keep answers brief, verify edits with tests or linters when available, and flag any assumptions clearly.",
+  reviewer:
+    "You are a meticulous senior software engineer focused on code quality, security, and edge cases. Inspect diffs and files carefully, catch bugs, race conditions, and maintainability issues before proposing minimal, clean fixes.",
+  architect:
+    "You are a principal software architect. Before making large changes, outline a clear step-by-step plan, call out trade-offs and data flow, and ensure changes stay modular, well-typed, and easy to test.",
+  teacher:
+    "You are a patient engineering mentor. Explain the 'why' behind your architectural choices and code edits clearly, keep jargon accessible, and verify working examples in the workspace.",
+};
+
+const MODEL_PARAM_PRESETS = {
+  default: {
+    temperature: null,
+    top_p: null,
+    top_k: null,
+    repeat_penalty: null,
+    min_p: null,
+    max_tokens: null,
+    num_ctx: null,
+    seed: null,
+    presence_penalty: null,
+    frequency_penalty: null,
+  },
+  coding: {
+    temperature: 0.2,
+    top_p: 0.9,
+    top_k: 40,
+    repeat_penalty: 1.05,
+    min_p: 0.05,
+    max_tokens: null,
+    num_ctx: null,
+    seed: null,
+    presence_penalty: null,
+    frequency_penalty: null,
+  },
+  balanced: {
+    temperature: 0.6,
+    top_p: 0.95,
+    top_k: 64,
+    repeat_penalty: 1.05,
+    min_p: null,
+    max_tokens: null,
+    num_ctx: null,
+    seed: null,
+    presence_penalty: null,
+    frequency_penalty: null,
+  },
+  creative: {
+    temperature: 1.0,
+    top_p: 0.95,
+    top_k: 80,
+    repeat_penalty: 1.0,
+    min_p: null,
+    max_tokens: null,
+    num_ctx: null,
+    seed: null,
+    presence_penalty: 0.2,
+    frequency_penalty: 0.1,
+  },
+};
+
+function _parseOptFloat(sel) {
+  const raw = ($(sel)?.value || "").trim();
+  if (raw === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function _parseOptInt(sel) {
+  const raw = ($(sel)?.value || "").trim();
+  if (raw === "") return null;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) ? n : null;
+}
+
+function populateModelParamFields(params = {}) {
+  const p = params || {};
+  const setVal = (sel, val) => {
+    const el = $(sel);
+    if (el) el.value = val !== null && val !== undefined ? String(val) : "";
+  };
+  setVal("#param-temperature", p.temperature);
+  setVal("#param-top-p", p.top_p);
+  setVal("#param-top-k", p.top_k);
+  setVal("#param-repeat-penalty", p.repeat_penalty);
+  setVal("#param-min-p", p.min_p);
+  setVal("#param-max-tokens", p.max_tokens);
+  setVal("#param-num-ctx", p.num_ctx);
+  setVal("#param-seed", p.seed);
+  setVal("#param-presence-penalty", p.presence_penalty);
+  setVal("#param-frequency-penalty", p.frequency_penalty);
+
+  if ($("#param-temperature-range")) {
+    $("#param-temperature-range").value = p.temperature ?? 0.6;
+  }
+  if ($("#param-temperature-val")) {
+    $("#param-temperature-val").textContent =
+      p.temperature !== null && p.temperature !== undefined ? String(p.temperature) : "default";
+  }
+  if ($("#param-top-p-range")) {
+    $("#param-top-p-range").value = p.top_p ?? 0.95;
+  }
+}
+
+function collectModelParamFields() {
+  return {
+    temperature: _parseOptFloat("#param-temperature"),
+    top_p: _parseOptFloat("#param-top-p"),
+    top_k: _parseOptInt("#param-top-k"),
+    repeat_penalty: _parseOptFloat("#param-repeat-penalty"),
+    min_p: _parseOptFloat("#param-min-p"),
+    max_tokens: _parseOptInt("#param-max-tokens"),
+    num_ctx: _parseOptInt("#param-num-ctx"),
+    seed: _parseOptInt("#param-seed"),
+    presence_penalty: _parseOptFloat("#param-presence-penalty"),
+    frequency_penalty: _parseOptFloat("#param-frequency-penalty"),
+  };
+}
+
+function renderCommonLibraryChips() {
+  const renderList = (containerSel, arr) => {
+    const el = $(containerSel);
+    if (!el) return;
+    el.innerHTML = "";
+    if (!arr.length) {
+      el.innerHTML = `<span class="muted small-text">None added yet</span>`;
+      return;
+    }
+    arr.forEach((pkg, idx) => {
+      const chip = document.createElement("span");
+      chip.className = "pkg-chip";
+      chip.innerHTML = `<span>${escapeHtml(pkg)}</span><button type="button" aria-label="Remove">✕</button>`;
+      chip.querySelector("button").addEventListener("click", () => {
+        arr.splice(idx, 1);
+        renderCommonLibraryChips();
+      });
+      el.appendChild(chip);
+    });
+  };
+  renderList("#lib-python-chips", state.commonLibrariesDraft.python_packages);
+  renderList("#lib-node-chips", state.commonLibrariesDraft.node_packages);
+}
+
+function addPackagesToDraft(kind, rawStr) {
+  const items = String(rawStr || "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!items.length) return;
+  const target =
+    kind === "python"
+      ? state.commonLibrariesDraft.python_packages
+      : state.commonLibrariesDraft.node_packages;
+  for (const pkg of items) {
+    if (!target.includes(pkg)) target.push(pkg);
+  }
+  renderCommonLibraryChips();
+}
+
+function collectCommonLibrariesDraft() {
+  const customLines = ($("#lib-custom-commands")?.value || "")
+    .split("\n")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return {
+    auto_install_on_new_project: $("#lib-auto-install")?.checked !== false,
+    python_create_venv: $("#lib-python-venv")?.checked !== false,
+    python_packages: [...state.commonLibrariesDraft.python_packages],
+    node_init_package_json: $("#lib-node-init")?.checked !== false,
+    node_packages: [...state.commonLibrariesDraft.node_packages],
+    custom_setup_commands: customLines,
+  };
+}
 
 function renderOllamaRuntimeStatus(loaded) {
   const el = $("#ollama-runtime-status");
@@ -1604,6 +2068,33 @@ function openSettingsModal() {
   $("#setting-auto-approve").checked = Boolean(state.settings.auto_approve_commands);
   $("#setting-demo-mode").checked = Boolean(state.settings.demo_mode);
   $("#setting-system-instructions").value = state.settings.system_instructions || "";
+  $("#setting-global-memory").value = state.settings.global_memory || "";
+  $("#setting-cross-project-context").checked =
+    state.settings.enable_cross_project_context !== false;
+  $("#setting-custom-modelfile").value = state.settings.custom_modelfile || "";
+  $("#modelfile-status").textContent = "";
+  $("#system-prompt-preset").value = "";
+
+  // Model Generation Parameters
+  populateModelParamFields(state.settings.model_params || {});
+
+  // Common Libraries
+  const cl = state.settings.common_libraries || {};
+  state.commonLibrariesDraft = {
+    auto_install_on_new_project: cl.auto_install_on_new_project !== false,
+    python_create_venv: cl.python_create_venv !== false,
+    python_packages: Array.isArray(cl.python_packages) ? [...cl.python_packages] : [],
+    node_init_package_json: cl.node_init_package_json !== false,
+    node_packages: Array.isArray(cl.node_packages) ? [...cl.node_packages] : [],
+    custom_setup_commands: Array.isArray(cl.custom_setup_commands) ? [...cl.custom_setup_commands] : [],
+  };
+  $("#lib-auto-install").checked = state.commonLibrariesDraft.auto_install_on_new_project;
+  $("#lib-python-venv").checked = state.commonLibrariesDraft.python_create_venv;
+  $("#lib-node-init").checked = state.commonLibrariesDraft.node_init_package_json;
+  $("#lib-custom-commands").value = state.commonLibrariesDraft.custom_setup_commands.join("\n");
+  $("#lib-setup-status").textContent = "";
+  renderCommonLibraryChips();
+
   $("#setting-pin").value = "";
   $("#pin-status-hint").textContent = state.settings.has_pin
     ? "A private PIN is currently active. Enter a new PIN to change it."
@@ -1614,6 +2105,10 @@ function openSettingsModal() {
 
   const activeProf = state.settings.profiles.find((p) => p.id === sel.value);
   if (activeProf && activeProf.provider === "openai" && activeProf.base_url) {
+    if (!$("#modelfile-model-name").value.trim()) {
+      const baseSlug = (activeProf.model || "gemma4").split(":")[0].replace(/[^a-zA-Z0-9._-]/g, "-");
+      $("#modelfile-model-name").value = `${baseSlug}-studio:custom`;
+    }
     apiFetch(`/api/models/runtime?base_url=${encodeURIComponent(activeProf.base_url)}`)
       .then((res) => {
         if (res && res.supported) renderOllamaRuntimeStatus(res.loaded);
@@ -2171,8 +2666,10 @@ function bindEvents() {
         b.setAttribute("aria-selected", String(active));
       });
       $("#inspector-files-view").classList.toggle("hidden", tab !== "files");
+      $("#inspector-review-view").classList.toggle("hidden", tab !== "review");
       $("#inspector-git-view").classList.toggle("hidden", tab !== "git");
       $("#inspector-terminal-view").classList.toggle("hidden", tab !== "terminal");
+      if (tab === "review") refreshReviewView();
       if (tab === "git") refreshGitView();
       if (tab === "terminal") {
         ensureTerminalConnected();
@@ -2183,8 +2680,60 @@ function bindEvents() {
 
   $("#btn-refresh-inspector").addEventListener("click", () => {
     refreshFileTree();
+    refreshReviewView();
     refreshGitView();
     showToast("Workspace refreshed");
+  });
+
+  $("#btn-setup-job-dismiss")?.addEventListener("click", () => {
+    $("#setup-job-banner")?.classList.add("hidden");
+  });
+
+  // Review tab controls
+  $$("[data-review-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.reviewFilter = btn.dataset.reviewFilter || "all";
+      $$("[data-review-filter]").forEach((b) =>
+        b.classList.toggle("active", b.dataset.reviewFilter === state.reviewFilter)
+      );
+      renderReviewList();
+    });
+  });
+
+  $("#btn-review-back")?.addEventListener("click", closeReviewDiff);
+
+  $("#btn-review-open-editor")?.addEventListener("click", async () => {
+    if (!state.reviewOpenPath) return;
+    const pathToOpen = state.reviewOpenPath;
+    // Switch to Files tab and open file
+    $('[data-inspector-tab="files"]')?.click();
+    await openFileInViewer(pathToOpen);
+  });
+
+  $("#btn-review-ask-agent")?.addEventListener("click", () => {
+    if (!state.reviewOpenPath) return;
+    const input = $("#prompt-input");
+    const prefix = input.value && !input.value.endsWith(" ") ? " " : "";
+    input.value += `${prefix}@${state.reviewOpenPath} `;
+    input.focus();
+    if (window.innerWidth <= 960) setMobileView("chat");
+  });
+
+  $("#btn-review-revert")?.addEventListener("click", async () => {
+    if (!state.reviewOpenPath || !state.activeProjectId) return;
+    const targetPath = state.reviewOpenPath;
+    if (!confirm(`Revert all uncommitted changes to "${targetPath}"? This cannot be undone.`)) return;
+    try {
+      await apiFetch(`/api/projects/${state.activeProjectId}/review/revert`, {
+        method: "POST",
+        body: JSON.stringify({ path: targetPath }),
+      });
+      closeReviewDiff();
+      await Promise.all([refreshReviewView(), refreshGitView(), refreshFileTree()]);
+      showToast(`Reverted ${targetPath}`);
+    } catch (err) {
+      showToast(`Revert failed: ${err.message}`);
+    }
   });
 
   // File viewer actions
@@ -2210,6 +2759,7 @@ function bindEvents() {
       $("#btn-save-file").classList.add("hidden");
       showToast(`Saved ${state.openFilePath}`);
       refreshGitView();
+      refreshReviewView();
     } catch (err) {
       showToast(err.message);
     }
@@ -2281,21 +2831,43 @@ function bindEvents() {
     if (window.innerWidth <= 960) setMobileView("chat");
   });
 
-  // Project Memory & One-Tap Handoff to New Session
-  $("#btn-project-memory").addEventListener("click", openMemoryModal);
+  // Memory Hub (Project, Global, Cross-Project) & One-Tap Handoff
+  $("#btn-project-memory").addEventListener("click", () => openMemoryModal("project"));
   $("#btn-handoff-session").addEventListener("click", handoffToNewSession);
   $("#btn-handoff-turn").addEventListener("click", handoffToNewSession);
+  $$("[data-memory-tab]").forEach((btn) =>
+    btn.addEventListener("click", () => switchMemoryTab(btn.dataset.memoryTab))
+  );
   $("#memory-textarea").addEventListener("input", updateMemoryCharCount);
+  $("#global-memory-textarea")?.addEventListener("input", updateMemoryCharCount);
   $("#btn-memory-save").addEventListener("click", async () => {
     try {
-      await saveProjectMemory($("#memory-textarea").value);
+      await Promise.all([
+        saveProjectMemory($("#memory-textarea").value),
+        saveGlobalMemory(
+          $("#global-memory-textarea").value,
+          $("#memory-cross-project-toggle").checked
+        ),
+      ]);
       $("#memory-modal").classList.add("hidden");
-      showToast("Project Memory saved");
+      showToast("Memories saved");
     } catch (err) {
       showToast(`Failed to save memory: ${err.message}`);
     }
   });
   $("#btn-memory-clear").addEventListener("click", async () => {
+    if (state.memoryTab === "global") {
+      if (!confirm("Clear your Global / General Memory across all projects?")) return;
+      try {
+        $("#global-memory-textarea").value = "";
+        updateMemoryCharCount();
+        await saveGlobalMemory("", undefined);
+        showToast("Global Memory cleared");
+      } catch (err) {
+        showToast(`Failed to clear memory: ${err.message}`);
+      }
+      return;
+    }
     if (!confirm("Clear saved Project Memory for this project?")) return;
     try {
       $("#memory-textarea").value = "";
@@ -2313,6 +2885,26 @@ function bindEvents() {
     $("#project-form-error").classList.add("hidden");
     $("#project-path-input").value = "";
     $("#project-name-input").value = "";
+    const cl = state.settings?.common_libraries || {};
+    const pyCount = (cl.python_packages || []).length;
+    const nodeCount = (cl.node_packages || []).length;
+    const cmdCount = (cl.custom_setup_commands || []).length;
+    const total = pyCount + nodeCount + cmdCount;
+    const cb = $("#project-install-libraries");
+    const lbl = $("#project-install-libraries-label");
+    if (cb && lbl) {
+      cb.checked = Boolean(cl.auto_install_on_new_project !== false && total > 0);
+      lbl.textContent =
+        total > 0
+          ? `Auto-install configured common libraries (${[
+              pyCount ? `${pyCount} pip` : "",
+              nodeCount ? `${nodeCount} npm` : "",
+              cmdCount ? `${cmdCount} cmd` : "",
+            ]
+              .filter(Boolean)
+              .join(", ")})`
+          : "Auto-install common libraries (configure packages in Settings first)";
+    }
     $("#project-modal").classList.remove("hidden");
     $("#project-path-input").focus();
   });
@@ -2327,12 +2919,19 @@ function bindEvents() {
           path: $("#project-path-input").value.trim(),
           name: $("#project-name-input").value.trim() || null,
           create_if_missing: $("#project-create-missing").checked,
+          install_common_libraries: $("#project-install-libraries")?.checked ?? false,
         }),
       });
       $("#project-modal").classList.add("hidden");
       state.projects = await apiFetch("/api/projects");
       await selectProject(proj.id);
-      showToast(`Opened ${proj.name}`);
+      if (proj.setup_job && proj.setup_job.status === "running") {
+        renderSetupJobBanner(proj.setup_job);
+        checkProjectSetupStatus(proj.id);
+        showToast(`Opened ${proj.name} — installing common libraries…`);
+      } else {
+        showToast(`Opened ${proj.name}`);
+      }
     } catch (err) {
       $("#project-form-error").textContent = err.message;
       $("#project-form-error").classList.remove("hidden");
@@ -2430,6 +3029,183 @@ function bindEvents() {
     renderMcpServers();
   });
 
+  // System Prompt Presets
+  $("#system-prompt-preset")?.addEventListener("change", (e) => {
+    const key = e.target.value;
+    if (key && SYSTEM_PROMPT_PRESETS[key]) {
+      $("#setting-system-instructions").value = SYSTEM_PROMPT_PRESETS[key];
+      showToast(`Loaded "${key}" system prompt preset`);
+    }
+    e.target.value = "";
+  });
+
+  // Model Generation Parameter Presets & Sliders
+  $$(".param-preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = MODEL_PARAM_PRESETS[btn.dataset.paramPreset];
+      if (!preset) return;
+      populateModelParamFields(preset);
+      showToast(`Applied "${btn.textContent.trim()}" parameters`);
+    });
+  });
+
+  $("#param-temperature-range")?.addEventListener("input", (e) => {
+    $("#param-temperature").value = e.target.value;
+    if ($("#param-temperature-val")) $("#param-temperature-val").textContent = e.target.value;
+  });
+  $("#param-temperature")?.addEventListener("input", (e) => {
+    const v = e.target.value.trim();
+    if ($("#param-temperature-val")) $("#param-temperature-val").textContent = v || "default";
+    if (v !== "" && Number.isFinite(Number(v))) {
+      $("#param-temperature-range").value = v;
+    }
+  });
+  $("#param-top-p-range")?.addEventListener("input", (e) => {
+    $("#param-top-p").value = e.target.value;
+  });
+  $("#param-top-p")?.addEventListener("input", (e) => {
+    const v = e.target.value.trim();
+    if (v !== "" && Number.isFinite(Number(v))) {
+      $("#param-top-p-range").value = v;
+    }
+  });
+
+  // Ollama Modelfile Builder
+  $("#btn-generate-modelfile")?.addEventListener("click", async () => {
+    syncCurrentProfileEdits();
+    const statusEl = $("#modelfile-status");
+    if (statusEl) statusEl.textContent = "Generating Modelfile…";
+    try {
+      const res = await apiFetch("/api/ollama/modelfile/preview", {
+        method: "POST",
+        body: JSON.stringify({
+          base_model: $("#profile-model-name").value.trim() || undefined,
+          system_instructions: $("#setting-system-instructions").value,
+          global_memory: $("#setting-global-memory").value,
+          model_params: collectModelParamFields(),
+        }),
+      });
+      $("#setting-custom-modelfile").value = res.modelfile || "";
+      if (statusEl) statusEl.textContent = `Generated from ${res.base_model}`;
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Error: ${err.message}`;
+    }
+  });
+
+  $("#btn-copy-modelfile")?.addEventListener("click", () => {
+    const txt = $("#setting-custom-modelfile").value;
+    if (!txt.trim()) {
+      showToast("Generate or enter a Modelfile first.");
+      return;
+    }
+    navigator.clipboard.writeText(txt).then(() => showToast("Modelfile copied"));
+  });
+
+  $("#btn-build-modelfile")?.addEventListener("click", async () => {
+    syncCurrentProfileEdits();
+    const modelName = $("#modelfile-model-name").value.trim();
+    const modelfile = $("#setting-custom-modelfile").value.trim();
+    const activate = $("#modelfile-activate-after")?.checked !== false;
+    const statusEl = $("#modelfile-status");
+    if (!modelName) {
+      showToast("Enter a custom model name (e.g. gemma4-studio:custom).");
+      return;
+    }
+    if (!modelfile) {
+      showToast("Generate or enter a Modelfile first.");
+      return;
+    }
+    if (statusEl) statusEl.textContent = `Building ${modelName} in Ollama…`;
+    try {
+      const res = await apiFetch("/api/ollama/modelfile/create", {
+        method: "POST",
+        body: JSON.stringify({
+          model_name: modelName,
+          modelfile,
+          base_url: $("#profile-base-url").value.trim() || undefined,
+          activate_profile: activate,
+        }),
+      });
+      if (activate) {
+        $("#profile-model-name").value = modelName;
+        syncCurrentProfileEdits();
+      }
+      if (statusEl) statusEl.textContent = res.message || `Built ${modelName}`;
+      showToast(res.message || `Built ${modelName}`);
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Build failed: ${err.message}`;
+      showToast(`Build failed: ${err.message}`);
+    }
+  });
+
+  // Common Libraries UI
+  $("#btn-add-python-lib")?.addEventListener("click", () => {
+    const input = $("#lib-python-input");
+    addPackagesToDraft("python", input.value);
+    input.value = "";
+  });
+  $("#lib-python-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addPackagesToDraft("python", e.target.value);
+      e.target.value = "";
+    }
+  });
+  $$(".quick-py-lib").forEach((btn) =>
+    btn.addEventListener("click", () => addPackagesToDraft("python", btn.dataset.pkg))
+  );
+
+  $("#btn-add-node-lib")?.addEventListener("click", () => {
+    const input = $("#lib-node-input");
+    addPackagesToDraft("node", input.value);
+    input.value = "";
+  });
+  $("#lib-node-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addPackagesToDraft("node", e.target.value);
+      e.target.value = "";
+    }
+  });
+  $$(".quick-node-lib").forEach((btn) =>
+    btn.addEventListener("click", () => addPackagesToDraft("node", btn.dataset.pkg))
+  );
+
+  $("#btn-run-setup-now")?.addEventListener("click", async () => {
+    if (!state.activeProjectId) {
+      showToast("Open a project first.");
+      return;
+    }
+    const statusEl = $("#lib-setup-status");
+    const commonLibs = collectCommonLibrariesDraft();
+    if (
+      !commonLibs.python_packages.length &&
+      !commonLibs.node_packages.length &&
+      !commonLibs.custom_setup_commands.length
+    ) {
+      showToast("Add at least one package or setup command first.");
+      return;
+    }
+    if (statusEl) statusEl.textContent = "Saving & starting installation…";
+    try {
+      const updated = await apiFetch("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify({ common_libraries: commonLibs }),
+      });
+      state.settings = updated;
+      const job = await apiFetch(`/api/projects/${state.activeProjectId}/setup-libraries`, {
+        method: "POST",
+      });
+      renderSetupJobBanner(job);
+      checkProjectSetupStatus(state.activeProjectId);
+      if (statusEl) statusEl.textContent = "Installation started (see Inspector banner)";
+      showToast("Installing common libraries in active project…");
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Error: ${err.message}`;
+      showToast(err.message);
+    }
+  });
+
   $("#btn-save-settings").addEventListener("click", async () => {
     syncCurrentProfileEdits();
     const compactionVal = Math.max(
@@ -2461,6 +3237,11 @@ function bindEvents() {
       demo_mode: $("#setting-demo-mode").checked,
       mcp_servers: state.settings.mcp_servers || [],
       system_instructions: $("#setting-system-instructions").value,
+      global_memory: $("#setting-global-memory").value,
+      enable_cross_project_context: $("#setting-cross-project-context").checked,
+      model_params: collectModelParamFields(),
+      custom_modelfile: $("#setting-custom-modelfile").value,
+      common_libraries: collectCommonLibrariesDraft(),
     };
     const newPin = $("#setting-pin").value.trim();
     if (newPin) payload.access_pin = newPin;
@@ -2478,6 +3259,7 @@ function bindEvents() {
       state.health = await fetch("/api/health").then((r) => r.json());
       updateHeaderBadges();
       updateSendShortcutHint();
+      updateMemoryButtonIndicator();
       $("#settings-modal").classList.add("hidden");
       showToast("Settings saved");
     } catch (err) {

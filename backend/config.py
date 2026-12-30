@@ -44,6 +44,54 @@ class McpServerEntry(BaseModel):
     env: dict[str, str] = Field(default_factory=dict)
 
 
+class ModelParameters(BaseModel):
+    """Optional inference generation parameters injected via local proxy or Ollama Modelfile."""
+
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    top_k: Optional[int] = None
+    repeat_penalty: Optional[float] = None
+    min_p: Optional[float] = None
+    max_tokens: Optional[int] = None
+    presence_penalty: Optional[float] = None
+    frequency_penalty: Optional[float] = None
+    num_ctx: Optional[int] = None
+    seed: Optional[int] = None
+
+    def has_any_override(self) -> bool:
+        return any(
+            getattr(self, field_name) is not None
+            for field_name in (
+                "temperature",
+                "top_p",
+                "top_k",
+                "repeat_penalty",
+                "min_p",
+                "max_tokens",
+                "presence_penalty",
+                "frequency_penalty",
+                "num_ctx",
+                "seed",
+            )
+        )
+
+
+class CommonLibrariesConfig(BaseModel):
+    """Default packages and setup commands automatically installed for new projects."""
+
+    auto_install_on_new_project: bool = True
+    python_create_venv: bool = True
+    python_packages: list[str] = Field(default_factory=list)
+    node_init_package_json: bool = True
+    node_packages: list[str] = Field(default_factory=list)
+    custom_setup_commands: list[str] = Field(default_factory=list)
+
+    def has_any_items(self) -> bool:
+        return bool(
+            self.python_packages or self.node_packages or self.custom_setup_commands
+        )
+
+
 class AppSettings(BaseModel):
     """Top-level persistent settings for Antigravity Studio."""
 
@@ -68,6 +116,11 @@ class AppSettings(BaseModel):
         ".venv, build outputs, and lockfiles, and read targeted ranges instead of dumping "
         "entire directories), and verify your changes when appropriate."
     )
+    global_memory: str = ""
+    enable_cross_project_context: bool = True
+    model_params: ModelParameters = Field(default_factory=ModelParameters)
+    custom_modelfile: str = ""
+    common_libraries: CommonLibrariesConfig = Field(default_factory=CommonLibrariesConfig)
     access_pin: str = ""  # Optional PIN for private LAN / Tailscale access
     auth_secret: str = Field(default_factory=lambda: secrets.token_hex(24))
     demo_mode: bool = False

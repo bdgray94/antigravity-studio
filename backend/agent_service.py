@@ -22,6 +22,7 @@ from .config import (
 )
 
 from .git_tools import GIT_APPROVAL_TOOLS, make_workspace_git_tools
+from .studio_tools import make_studio_memory_tools
 
 # Detects degenerate repetition loops such as `<|channel|><|channel|>...` or `ôtsôtsôts...`
 _REPETITION_LOOP_RE = re.compile(r"(.{2,32}?)\1{11,}$", re.DOTALL)
@@ -426,11 +427,14 @@ class AgentSessionManager:
         workspace_path: str,
         profile: ModelProfile,
         settings: AppSettings,
+        project_id: str = "",
         project_memory: str = "",
+        cross_project_context: str = "",
     ) -> str:
         return json.dumps(
             {
                 "workspace": workspace_path,
+                "project_id": project_id,
                 "provider": profile.provider,
                 "base_url": profile.base_url,
                 "model": profile.model,
@@ -440,9 +444,13 @@ class AgentSessionManager:
                 "lightweight": settings.lightweight_preset,
                 "compaction_threshold": settings.compaction_threshold,
                 "enable_git_tools": settings.enable_git_tools,
+                "enable_cross_project_context": settings.enable_cross_project_context,
                 "mcp_servers": [s.model_dump() for s in settings.mcp_servers],
                 "system_instructions": settings.system_instructions,
+                "global_memory": (settings.global_memory or "").strip()[:4000],
                 "project_memory": (project_memory or "").strip()[:4000],
+                "cross_project_context": (cross_project_context or "").strip()[:2200],
+                "model_params": settings.model_params.model_dump(),
             },
             sort_keys=True,
         )
@@ -508,16 +516,25 @@ class AgentSessionManager:
         workspace_path: str,
         profile: ModelProfile,
         settings: AppSettings,
+        project_id: str = "",
         project_memory: str = "",
+        cross_project_context: str = "",
     ) -> Any:
         ensure_app_dirs()
         workspace = os.path.abspath(os.path.expanduser(workspace_path))
         os.makedirs(workspace, exist_ok=True)
 
-        # Build custom workspace Git/GitHub tools when enabled
-        custom_tools = (
-            make_workspace_git_tools(workspace) if settings.enable_git_tools else []
-        )
+        # Build custom workspace Git/GitHub tools + Studio memory/cross-project tools
+        custom_tools: list[Any] = []
+        if settings.enable_git_tools:
+            custom_tools.extend(make_workspace_git_tools(workspace))
+        if project_id:
+            custom_tools.extend(
+                make_studio_memory_tools(
+                    active_project_id=project_id,
+                    enable_cross_project=bool(settings.enable_cross_project_context),
+                )
+            )
 
         # Build configured stdio MCP servers
         mcp_configs: list[Any] = []
@@ -594,6 +611,12 @@ class AgentSessionManager:
         sys_parts: list[str] = []
         if settings.system_instructions.strip():
             sys_parts.append(settings.system_instructions.strip())
+        global_mem = (settings.global_memory or "").strip()[:4000]
+        if global_mem:
+            sys_parts.append(
+                "## General Memories & User Preferences (applies across all projects)\n"
+                f"{global_mem}"
+            )
         mem_clean = (project_memory or "").strip()[:4000]
         if mem_clean:
             sys_parts.append(
@@ -602,6 +625,8 @@ class AgentSessionManager:
                 "Verify files on disk if anything looks outdated.\n\n"
                 f"{mem_clean}"
             )
+        if settings.enable_cross_project_context and (cross_project_context or "").strip():
+            sys_parts.append(cross_project_context.strip()[:2200])
         if sys_parts:
             common_kwargs["system_instructions"] = "\n\n".join(sys_parts)
 
@@ -618,9 +643,16 @@ class AgentSessionManager:
                 **common_kwargs,
             )
 
+        effective_base_url = profile.base_url
+        if settings.model_params.has_any_override() and profile.base_url.strip():
+            studio_port = int(os.environ.get("ANTIGRAVITY_STUDIO_PORT", "8765"))
+            effective_base_url = (
+                f"http://127.0.0.1:{studio_port}/api/llm-proxy/{profile.id}/v1"
+            )
+
         cfg = LocalOpenAIAgentConfig(
             model=profile.model,
-            base_url=profile.base_url,
+            base_url=effective_base_url,
             **common_kwargs,
         )
         if settings.lightweight_preset:
@@ -633,9 +665,18 @@ class AgentSessionManager:
         workspace_path: str,
         profile: ModelProfile,
         settings: AppSettings,
+        project_id: str = "",
         project_memory: str = "",
+        cross_project_context: str = "",
     ) -> ActiveSessionRuntime:
-        fp = self._fingerprint(workspace_path, profile, settings, project_memory)
+        fp = self._fingerprint(
+            workspace_path,
+            profile,
+            settings,
+            project_id=project_id,
+            project_memory=project_memory,
+            cross_project_context=cross_project_context,
+        )
         existing = self._sessions.get(session_id)
         if existing and existing.config_fingerprint == fp:
             return existing
@@ -644,7 +685,13 @@ class AgentSessionManager:
             await self.close_session(session_id)
 
         cfg = self._build_sdk_config(
-            session_id, workspace_path, profile, settings, project_memory=project_memory
+            session_id,
+            workspace_path,
+            profile,
+            settings,
+            project_id=project_id,
+            project_memory=project_memory,
+            cross_project_context=cross_project_context,
         )
         agent = Agent(cfg)
         await agent.__aenter__()
@@ -665,7 +712,9 @@ class AgentSessionManager:
         attachments: list[dict[str, Any]],
         settings: AppSettings,
         emit: EventCallback,
+        project_id: str = "",
         project_memory: str = "",
+        cross_project_context: str = "",
     ) -> dict[str, Any]:
         """Run one agent turn, streaming thoughts, tool calls, and text tokens."""
         self.set_emitter(session_id, emit)
@@ -699,7 +748,9 @@ class AgentSessionManager:
             workspace_path=workspace_path,
             profile=profile,
             settings=settings,
+            project_id=project_id,
             project_memory=project_memory,
+            cross_project_context=cross_project_context,
         )
 
         async with runtime.lock:

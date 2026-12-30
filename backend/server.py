@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import os
 import platform
 import socket
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -21,12 +23,13 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -40,17 +43,29 @@ from .agent_service import (
 from .config import (
     UPLOADS_DIR,
     AppSettings,
+    CommonLibrariesConfig,
     McpServerEntry,
+    ModelParameters,
     ModelProfile,
     ensure_app_dirs,
     get_active_profile,
     load_settings,
     save_settings,
 )
+from .project_setup import (
+    build_ollama_modelfile,
+    create_ollama_model,
+    get_setup_job,
+    start_project_setup,
+)
+from .studio_tools import build_cross_project_context
 from .workspace_fs import (
+    get_file_review_diff,
     get_git_overview,
+    get_review_changes,
     list_workspace_tree,
     read_workspace_file,
+    revert_workspace_file,
     write_workspace_file,
 )
 from .host_tools import (
@@ -70,6 +85,59 @@ agent_manager = AgentSessionManager()
 session_sockets: dict[str, set[WebSocket]] = {}
 active_turns: dict[str, dict[str, Any]] = {}
 session_last_errors: dict[str, dict[str, Any]] = {}
+session_touched_files: dict[str, dict[str, dict[str, Any]]] = {}
+
+_FILE_MUTATING_TOOLS = {
+    "create_file",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "delete_file",
+    "write_file",
+    "patch_file",
+    "apply_patch",
+}
+
+
+def _record_agent_touched_file(
+    session_id: str,
+    workspace_path: str,
+    tool_call: dict[str, Any],
+) -> None:
+    """Track files modified or created by the agent during a session for the Review tab."""
+    tname = str(tool_call.get("name") or "").strip().lower()
+    if tname not in _FILE_MUTATING_TOOLS:
+        return
+    args = tool_call.get("args") or {}
+    if not isinstance(args, dict):
+        return
+    raw_target = (
+        args.get("path")
+        or args.get("file_path")
+        or args.get("TargetFile")
+        or args.get("filename")
+        or ""
+    )
+    if not raw_target:
+        return
+    try:
+        root = Path(workspace_path).expanduser().resolve()
+        candidate = Path(str(raw_target))
+        if not candidate.is_absolute():
+            candidate = (root / candidate).resolve()
+        else:
+            candidate = candidate.resolve()
+        rel = candidate.relative_to(root).as_posix()
+    except Exception:
+        rel = str(raw_target).replace("\\", "/").lstrip("./")
+    if not rel:
+        return
+    bucket = session_touched_files.setdefault(session_id, {})
+    bucket[rel] = {
+        "action": tname,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
 
 _reboot_handler: Optional[Any] = None
 _reboot_in_progress = False
@@ -231,6 +299,11 @@ class SettingsUpdateRequest(BaseModel):
     notify_on_approval: Optional[bool] = None
     notify_sound: Optional[bool] = None
     system_instructions: Optional[str] = None
+    global_memory: Optional[str] = None
+    enable_cross_project_context: Optional[bool] = None
+    model_params: Optional[ModelParameters] = None
+    custom_modelfile: Optional[str] = None
+    common_libraries: Optional[CommonLibrariesConfig] = None
     access_pin: Optional[str] = None
     demo_mode: Optional[bool] = None
 
@@ -279,6 +352,16 @@ async def update_settings(
         settings.notify_sound = req.notify_sound
     if req.system_instructions is not None:
         settings.system_instructions = req.system_instructions
+    if req.global_memory is not None:
+        settings.global_memory = req.global_memory.strip()[:4000]
+    if req.enable_cross_project_context is not None:
+        settings.enable_cross_project_context = req.enable_cross_project_context
+    if req.model_params is not None:
+        settings.model_params = req.model_params
+    if req.custom_modelfile is not None:
+        settings.custom_modelfile = req.custom_modelfile[:16000]
+    if req.common_libraries is not None:
+        settings.common_libraries = req.common_libraries
     if req.access_pin is not None:
         settings.access_pin = req.access_pin.strip()
     if req.demo_mode is not None:
@@ -384,6 +467,7 @@ class CreateProjectRequest(BaseModel):
     path: str
     name: Optional[str] = None
     create_if_missing: bool = False
+    install_common_libraries: Optional[bool] = None
 
 
 class CreateSessionRequest(BaseModel):
@@ -405,12 +489,14 @@ async def api_list_projects(_settings: AppSettings = Depends(verify_auth)) -> li
 @app.post("/api/projects")
 async def api_create_project(
     req: CreateProjectRequest,
-    _settings: AppSettings = Depends(verify_auth),
+    settings: AppSettings = Depends(verify_auth),
 ) -> dict[str, Any]:
     target = Path(req.path).expanduser().resolve()
+    created_new_dir = False
     if not target.exists():
         if req.create_if_missing:
             target.mkdir(parents=True, exist_ok=True)
+            created_new_dir = True
         else:
             raise HTTPException(
                 status_code=400,
@@ -424,7 +510,49 @@ async def api_create_project(
     if not sessions:
         await storage.create_session(proj["id"], "Main Session")
     proj["exists"] = True
+
+    should_install = (
+        req.install_common_libraries
+        if req.install_common_libraries is not None
+        else (created_new_dir and settings.common_libraries.auto_install_on_new_project)
+    )
+    if should_install and settings.common_libraries.has_any_items():
+        proj["setup_job"] = start_project_setup(
+            project_id=proj["id"],
+            workspace_path=proj["path"],
+            config=settings.common_libraries,
+            host_env=settings.host_env,
+        )
     return proj
+
+
+@app.post("/api/projects/{project_id}/setup-libraries")
+async def api_setup_project_libraries(
+    project_id: str,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if not settings.common_libraries.has_any_items():
+        raise HTTPException(
+            status_code=400,
+            detail="No common libraries or setup commands are configured in Settings yet.",
+        )
+    return start_project_setup(
+        project_id=project_id,
+        workspace_path=proj["path"],
+        config=settings.common_libraries,
+        host_env=settings.host_env,
+    )
+
+
+@app.get("/api/projects/{project_id}/setup-status")
+async def api_project_setup_status(
+    project_id: str,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    return get_setup_job(project_id)
 
 
 @app.delete("/api/projects/{project_id}")
@@ -790,6 +918,285 @@ async def api_project_git(
     return get_git_overview(proj["path"])
 
 
+# ---------- Review Tab (Agent File Changes & Diffs) ----------
+
+
+class RevertFileRequest(BaseModel):
+    path: str
+
+
+@app.get("/api/projects/{project_id}/review")
+async def api_project_review(
+    project_id: str,
+    session_id: Optional[str] = Query(default=None),
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    touched = session_touched_files.get(session_id, {}) if session_id else {}
+    return get_review_changes(proj["path"], agent_touched=touched)
+
+
+@app.get("/api/projects/{project_id}/review/diff")
+async def api_project_review_diff(
+    project_id: str,
+    path: str = Query(...),
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        return get_file_review_diff(proj["path"], path)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/projects/{project_id}/review/revert")
+async def api_project_review_revert(
+    project_id: str,
+    req: RevertFileRequest,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        return revert_workspace_file(proj["path"], req.path)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------- Global Memory & Ollama Modelfile Studio ----------
+
+
+@app.get("/api/memory/global")
+async def api_get_global_memory(
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    return {
+        "global_memory": settings.global_memory or "",
+        "enable_cross_project_context": settings.enable_cross_project_context,
+    }
+
+
+class UpdateGlobalMemoryRequest(BaseModel):
+    global_memory: Optional[str] = None
+    enable_cross_project_context: Optional[bool] = None
+
+
+@app.put("/api/memory/global")
+async def api_update_global_memory(
+    req: UpdateGlobalMemoryRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    if req.global_memory is not None:
+        settings.global_memory = req.global_memory.strip()[:4000]
+    if req.enable_cross_project_context is not None:
+        settings.enable_cross_project_context = req.enable_cross_project_context
+    save_settings(settings)
+    return {
+        "global_memory": settings.global_memory,
+        "enable_cross_project_context": settings.enable_cross_project_context,
+    }
+
+
+class ModelfilePreviewRequest(BaseModel):
+    base_model: Optional[str] = None
+    system_instructions: Optional[str] = None
+    global_memory: Optional[str] = None
+    model_params: Optional[ModelParameters] = None
+
+
+class ModelfileCreateRequest(BaseModel):
+    model_name: str
+    modelfile: str
+    base_url: Optional[str] = None
+    activate_profile: bool = False
+
+
+@app.post("/api/ollama/modelfile/preview")
+async def api_ollama_modelfile_preview(
+    req: ModelfilePreviewRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    profile = get_active_profile(settings)
+    base_model = (req.base_model or profile.model or "gemma4:12b").strip()
+    sys_prompt = (
+        req.system_instructions
+        if req.system_instructions is not None
+        else settings.system_instructions
+    )
+    global_mem = (
+        req.global_memory
+        if req.global_memory is not None
+        else settings.global_memory
+    )
+    params = req.model_params if req.model_params is not None else settings.model_params
+    content = build_ollama_modelfile(
+        base_model=base_model,
+        system_prompt=sys_prompt,
+        global_memory=global_mem,
+        params=params,
+    )
+    return {"base_model": base_model, "modelfile": content}
+
+
+@app.post("/api/ollama/modelfile/create")
+async def api_ollama_modelfile_create(
+    req: ModelfileCreateRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    profile = get_active_profile(settings)
+    base_url = (req.base_url or profile.base_url or "http://localhost:11434/v1").strip()
+    try:
+        result = await create_ollama_model(
+            base_url=base_url,
+            model_name=req.model_name,
+            modelfile=req.modelfile,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    settings.custom_modelfile = req.modelfile[:16000]
+    if req.activate_profile:
+        for prof in settings.profiles:
+            if prof.id == settings.active_profile_id:
+                prof.model = req.model_name.strip()
+                break
+    save_settings(settings)
+    result["activated"] = req.activate_profile
+    return result
+
+
+# ---------- Transparent Local OpenAI Parameter Proxy ----------
+
+
+def _inject_model_params(body: dict[str, Any], params: ModelParameters, is_ollama: bool) -> dict[str, Any]:
+    """Inject user-configured sampling parameters into an OpenAI /chat/completions payload."""
+    out = dict(body)
+    if params.temperature is not None:
+        out["temperature"] = float(params.temperature)
+    if params.top_p is not None:
+        out["top_p"] = float(params.top_p)
+    if params.max_tokens is not None:
+        out["max_tokens"] = int(params.max_tokens)
+    if params.presence_penalty is not None:
+        out["presence_penalty"] = float(params.presence_penalty)
+    if params.frequency_penalty is not None:
+        out["frequency_penalty"] = float(params.frequency_penalty)
+    if params.seed is not None:
+        out["seed"] = int(params.seed)
+
+    # Extra sampling parameters supported by Ollama (`options`) and llama.cpp / LM Studio / vLLM
+    if is_ollama:
+        opts = dict(out.get("options") or {})
+        if params.top_k is not None:
+            opts["top_k"] = int(params.top_k)
+        if params.repeat_penalty is not None:
+            opts["repeat_penalty"] = float(params.repeat_penalty)
+        if params.min_p is not None:
+            opts["min_p"] = float(params.min_p)
+        if params.num_ctx is not None:
+            opts["num_ctx"] = int(params.num_ctx)
+        if opts:
+            out["options"] = opts
+    else:
+        if params.top_k is not None:
+            out["top_k"] = int(params.top_k)
+        if params.repeat_penalty is not None:
+            out["repeat_penalty"] = float(params.repeat_penalty)
+        if params.min_p is not None:
+            out["min_p"] = float(params.min_p)
+    return out
+
+
+@app.api_route("/api/llm-proxy/{profile_id}/v1/{path:path}", methods=["GET", "POST"])
+async def api_llm_proxy(
+    profile_id: str,
+    path: str,
+    request: Request,
+) -> Response:
+    """Loopback-only OpenAI-compatible proxy that injects user model parameters (temperature, top_p, etc.)."""
+    client_host = request.client.host if request.client else ""
+    if client_host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(status_code=403, detail="LLM parameter proxy is loopback-only.")
+
+    settings = load_settings()
+    profile = next((p for p in settings.profiles if p.id == profile_id), None)
+    if profile is None:
+        profile = get_active_profile(settings)
+    upstream_base = (profile.base_url or "").rstrip("/")
+    if not upstream_base:
+        raise HTTPException(status_code=400, detail="Active profile has no OpenAI base_url.")
+
+    upstream_url = f"{upstream_base}/{path.lstrip('/')}"
+    if request.url.query:
+        upstream_url = f"{upstream_url}?{request.url.query}"
+
+    is_ollama = ":11434" in upstream_base or "ollama" in (profile.name or "").lower()
+    raw_body = await request.body()
+    is_streaming = False
+
+    if request.method == "POST" and path.strip("/") == "chat/completions" and raw_body:
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+            if isinstance(payload, dict):
+                is_streaming = bool(payload.get("stream"))
+                payload = _inject_model_params(payload, settings.model_params, is_ollama=is_ollama)
+                raw_body = json.dumps(payload).encode("utf-8")
+        except Exception:
+            pass
+
+    fwd_headers = {
+        k: v
+        for k, v in request.headers.items()
+        if k.lower() not in ("host", "content-length", "connection", "transfer-encoding")
+    }
+
+    if is_streaming:
+        client = httpx.AsyncClient(timeout=httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0))
+        req_obj = client.build_request(
+            request.method,
+            upstream_url,
+            headers=fwd_headers,
+            content=raw_body,
+        )
+        upstream_resp = await client.send(req_obj, stream=True)
+
+        async def _iter_stream():
+            try:
+                async for chunk in upstream_resp.aiter_raw():
+                    yield chunk
+            finally:
+                await upstream_resp.aclose()
+                await client.aclose()
+
+        return StreamingResponse(
+            _iter_stream(),
+            status_code=upstream_resp.status_code,
+            media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
+        )
+
+    async with httpx.AsyncClient(timeout=300.0) as client:
+        upstream_resp = await client.request(
+            request.method,
+            upstream_url,
+            headers=fwd_headers,
+            content=raw_body,
+        )
+        return Response(
+            content=upstream_resp.content,
+            status_code=upstream_resp.status_code,
+            media_type=upstream_resp.headers.get("content-type", "application/json"),
+        )
+
+
 # ---------- Multimodal Uploads ----------
 
 
@@ -926,6 +1333,9 @@ async def ws_session(
                         snap["thoughts"] += ev.get("delta") or ""
                     elif etype == "tool_call" and ev.get("tool_call"):
                         snap["tool_calls"].append(ev["tool_call"])
+                        _record_agent_touched_file(
+                            session_id, project["path"], ev["tool_call"]
+                        )
                     elif etype == "heartbeat":
                         snap["last_heartbeat"] = ev
                     await broadcast_session_event(session_id, ev)
@@ -940,6 +1350,12 @@ async def ws_session(
                     current_settings = load_settings()
                     latest_proj = await storage.get_project(project["id"])
                     proj_memory = (latest_proj or project).get("memory") or ""
+                    cross_ctx = ""
+                    if current_settings.enable_cross_project_context:
+                        all_projs = await storage.list_projects()
+                        cross_ctx = build_cross_project_context(
+                            project["id"], all_projs
+                        )
                     try:
                         result = await agent_manager.run_turn(
                             session_id=session_id,
@@ -948,7 +1364,9 @@ async def ws_session(
                             attachments=atts,
                             settings=current_settings,
                             emit=_emit_and_track,
+                            project_id=project["id"],
                             project_memory=proj_memory,
+                            cross_project_context=cross_ctx,
                         )
                         assistant_msg = await storage.add_message(
                             session_id=session_id,
