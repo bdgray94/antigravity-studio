@@ -9,6 +9,7 @@ import os
 import re
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
@@ -784,17 +785,37 @@ class AgentSessionManager:
         payload: Any = _build_prompt_payload(prompt, attachments)
 
         started_at = time.monotonic()
+        recent_token_samples: deque[tuple[float, int]] = deque()
         turn_state: dict[str, Any] = {
             "phase": "prefilling",
             "detail": "",
             "last_activity": started_at,
             "gen_started_at": None,
+            "last_token_at": None,
+            "active_gen_sec": 0.0,
             "chunks": 0,
             "thought_chars": 0,
             "text_chars": 0,
             "tool_count": 0,
             "loop_fragment": None,
         }
+
+        def _record_token_activity(now: float, char_count: int) -> None:
+            if turn_state["gen_started_at"] is None:
+                turn_state["gen_started_at"] = now
+            prev_tok = turn_state["last_token_at"]
+            # Only count inter-token deltas <= 2.5s as active decoding; longer gaps are
+            # tool execution, approval waits, or subsequent prompt prefills.
+            if prev_tok is not None:
+                gap = now - prev_tok
+                if 0.0 < gap <= 2.5:
+                    turn_state["active_gen_sec"] += gap
+            turn_state["last_token_at"] = now
+            recent_token_samples.append((now, char_count))
+            cutoff = now - 6.0
+            while recent_token_samples and recent_token_samples[0][0] < cutoff:
+                recent_token_samples.popleft()
+
         stall_timeout = max(0, int(settings.stall_timeout_seconds or 0))
         prefill_timeout = max(0, int(getattr(settings, "prefill_timeout_seconds", 300) or 0))
         detect_loops = bool(settings.auto_detect_loops)
@@ -812,6 +833,7 @@ class AgentSessionManager:
 
         def _on_sdk_retry(_msg: str) -> None:
             turn_state["last_activity"] = time.monotonic()
+            turn_state["last_token_at"] = None
             turn_state["phase"] = "prefilling"
             turn_state["detail"] = "retrying tool call"
 
@@ -850,8 +872,7 @@ class AgentSessionManager:
                     thought_tail = (thought_tail + thought)[-500:]
                     turn_state["phase"] = "thinking"
                     turn_state["last_activity"] = now
-                    if turn_state["gen_started_at"] is None:
-                        turn_state["gen_started_at"] = now
+                    _record_token_activity(now, len(thought))
                     turn_state["chunks"] += 1
                     turn_state["thought_chars"] += len(thought)
                     await emit({"type": "thought_delta", "delta": thought})
@@ -883,6 +904,7 @@ class AgentSessionManager:
                 turn_state["phase"] = "tool_running"
                 turn_state["detail"] = tool_name
                 turn_state["last_activity"] = time.monotonic()
+                turn_state["last_token_at"] = None
                 turn_state["tool_count"] += 1
                 await emit({"type": "tool_call", "tool_call": entry})
 
@@ -895,8 +917,7 @@ class AgentSessionManager:
                     text_tail = (text_tail + token)[-500:]
                     turn_state["phase"] = "writing"
                     turn_state["last_activity"] = now
-                    if turn_state["gen_started_at"] is None:
-                        turn_state["gen_started_at"] = now
+                    _record_token_activity(now, len(token))
                     turn_state["chunks"] += 1
                     turn_state["text_chars"] += len(token)
                     await emit({"type": "text_delta", "delta": token})
@@ -930,12 +951,30 @@ class AgentSessionManager:
                 )
                 total_chars = turn_state["thought_chars"] + turn_state["text_chars"]
                 est_tokens = total_chars // 4
+
+                cutoff = now - 6.0
+                while recent_token_samples and recent_token_samples[0][0] < cutoff:
+                    recent_token_samples.popleft()
+
+                active_sec = float(turn_state["active_gen_sec"])
                 gen_started = turn_state["gen_started_at"]
-                tok_per_sec = (
-                    round(est_tokens / max(0.5, now - gen_started), 1)
-                    if gen_started is not None and est_tokens > 0
-                    else 0.0
-                )
+                if (
+                    turn_state["phase"] in ("thinking", "writing")
+                    and len(recent_token_samples) >= 2
+                    and (now - recent_token_samples[-1][0]) <= 3.0
+                ):
+                    win_chars = sum(c for _, c in recent_token_samples)
+                    win_span = max(
+                        0.35,
+                        recent_token_samples[-1][0] - recent_token_samples[0][0],
+                    )
+                    tok_per_sec = round((win_chars / 4.0) / win_span, 1)
+                elif active_sec >= 0.35 and est_tokens > 0:
+                    tok_per_sec = round(est_tokens / active_sec, 1)
+                elif gen_started is not None and est_tokens > 0:
+                    tok_per_sec = round(est_tokens / max(0.5, now - gen_started), 1)
+                else:
+                    tok_per_sec = 0.0
 
                 if waiting_approval:
                     turn_state["last_activity"] = now

@@ -248,23 +248,71 @@ def update_host_env(
     return new_saved, warnings
 
 
+def _parse_ollama_host_port(merged_env: dict[str, str]) -> tuple[str, int]:
+    """Extract host and port for local Ollama readiness checks."""
+    raw = (merged_env.get("OLLAMA_HOST") or "127.0.0.1:11434").strip()
+    raw = re.sub(r"^https?://", "", raw).split("/", 1)[0]
+    if ":" in raw:
+        host_part, port_part = raw.rsplit(":", 1)
+        try:
+            port = int(port_part)
+        except ValueError:
+            port = 11434
+    else:
+        host_part, port = raw, 11434
+    if host_part in ("", "0.0.0.0", "::", "[::]"):
+        host_part = "127.0.0.1"
+    return host_part, port
+
+
+def _is_tcp_port_open(host: str, port: int, timeout: float = 0.25) -> bool:
+    import socket
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 async def restart_ollama(saved_env: dict[str, str]) -> dict[str, Any]:
     """Stop and relaunch Ollama on the host with the updated environment variables."""
+    import time
+
     sys_name = platform.system()
     merged_env = os.environ.copy()
-    for key, val in saved_env.items():
+    # Explicitly clear any OLLAMA_* key not present in saved_env so stale values
+    # from the parent process do not leak back into the restarted daemon.
+    for key in OLLAMA_ENV_KEYS:
+        val = (saved_env.get(key) or "").strip()
         if val:
             merged_env[key] = val
+        else:
+            merged_env.pop(key, None)
+    for key, val in saved_env.items():
+        if key not in OLLAMA_ENV_KEYS and val:
+            merged_env[key] = val
+
+    check_host, check_port = _parse_ollama_host_port(merged_env)
+
+    def _wait_port_state(want_open: bool, max_wait: float) -> bool:
+        deadline = time.monotonic() + max_wait
+        while time.monotonic() < deadline:
+            if _is_tcp_port_open(check_host, check_port) == want_open:
+                return True
+            time.sleep(0.25)
+        return _is_tcp_port_open(check_host, check_port) == want_open
 
     def _do_restart() -> dict[str, Any]:
         if sys_name == "Windows":
-            # Stop both the tray app and CLI daemon
-            for img in ("ollama.exe", "ollama app.exe"):
+            # Stop the tray app, CLI daemon, and any runner processes
+            for img in ("ollama app.exe", "ollama.exe", "ollama_llama_server.exe"):
                 subprocess.run(
                     ["taskkill", "/F", "/IM", img],
                     capture_output=True,
                     timeout=5,
                 )
+            _wait_port_state(want_open=False, max_wait=5.0)
             # Relaunch Ollama app if installed, else `ollama serve`
             local_app = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama app.exe"
             creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
@@ -277,7 +325,16 @@ async def restart_ollama(saved_env: dict[str, str]) -> dict[str, Any]:
                     creationflags=creationflags,
                     close_fds=True,
                 )
-                return {"ok": True, "message": "Restarted Ollama desktop app with updated environment."}
+                ready = _wait_port_state(want_open=True, max_wait=8.0)
+                return {
+                    "ok": ready,
+                    "verified": ready,
+                    "message": (
+                        "Restarted Ollama desktop app and verified it is listening with updated environment."
+                        if ready
+                        else "Relaunched Ollama desktop app, but port 11434 did not respond within 8s — check Ollama tray icon."
+                    ),
+                }
             ollama_bin = shutil.which("ollama")
             if ollama_bin:
                 subprocess.Popen(
@@ -286,15 +343,34 @@ async def restart_ollama(saved_env: dict[str, str]) -> dict[str, Any]:
                     creationflags=creationflags,
                     close_fds=True,
                 )
-                return {"ok": True, "message": "Restarted `ollama serve` with updated environment."}
-            return {"ok": False, "message": "Ollama executable not found on PATH or LocalAppData."}
+                ready = _wait_port_state(want_open=True, max_wait=8.0)
+                return {
+                    "ok": ready,
+                    "verified": ready,
+                    "message": (
+                        "Restarted `ollama serve` and verified it is listening with updated environment."
+                        if ready
+                        else "Relaunched `ollama serve`, but port 11434 did not respond within 8s."
+                    ),
+                }
+            return {"ok": False, "verified": False, "message": "Ollama executable not found on PATH or LocalAppData."}
 
         elif sys_name == "Darwin":
             subprocess.run(["osascript", "-e", 'quit app "Ollama"'], capture_output=True, timeout=5)
             subprocess.run(["pkill", "-x", "ollama"], capture_output=True, timeout=5)
+            _wait_port_state(want_open=False, max_wait=5.0)
             if Path("/Applications/Ollama.app").exists():
                 subprocess.Popen(["open", "-a", "Ollama"], env=merged_env)
-                return {"ok": True, "message": "Restarted Ollama.app with updated launchctl environment."}
+                ready = _wait_port_state(want_open=True, max_wait=8.0)
+                return {
+                    "ok": ready,
+                    "verified": ready,
+                    "message": (
+                        "Restarted Ollama.app and verified it is listening with updated launchctl environment."
+                        if ready
+                        else "Relaunched Ollama.app, but port 11434 did not respond within 8s."
+                    ),
+                }
             ollama_bin = shutil.which("ollama")
             if ollama_bin:
                 subprocess.Popen(
@@ -304,11 +380,21 @@ async def restart_ollama(saved_env: dict[str, str]) -> dict[str, Any]:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                return {"ok": True, "message": "Restarted `ollama serve` with updated environment."}
-            return {"ok": False, "message": "Ollama.app and `ollama` CLI were not found."}
+                ready = _wait_port_state(want_open=True, max_wait=8.0)
+                return {
+                    "ok": ready,
+                    "verified": ready,
+                    "message": (
+                        "Restarted `ollama serve` and verified it is listening with updated environment."
+                        if ready
+                        else "Relaunched `ollama serve`, but port 11434 did not respond within 8s."
+                    ),
+                }
+            return {"ok": False, "verified": False, "message": "Ollama.app and `ollama` CLI were not found."}
 
         else:
             subprocess.run(["pkill", "-x", "ollama"], capture_output=True, timeout=5)
+            _wait_port_state(want_open=False, max_wait=5.0)
             ollama_bin = shutil.which("ollama")
             if ollama_bin:
                 subprocess.Popen(
@@ -318,14 +404,19 @@ async def restart_ollama(saved_env: dict[str, str]) -> dict[str, Any]:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                return {"ok": True, "message": "Restarted `ollama serve` with updated environment."}
-            return {"ok": False, "message": "`ollama` binary not found on PATH."}
+                ready = _wait_port_state(want_open=True, max_wait=8.0)
+                return {
+                    "ok": ready,
+                    "verified": ready,
+                    "message": (
+                        "Restarted `ollama serve` and verified it is listening with updated environment."
+                        if ready
+                        else "Relaunched `ollama serve`, but port 11434 did not respond within 8s."
+                    ),
+                }
+            return {"ok": False, "verified": False, "message": "`ollama` binary not found on PATH."}
 
-    result = await asyncio.to_thread(_do_restart)
-    # Give Ollama a brief moment to bind its port
-    if result.get("ok"):
-        await asyncio.sleep(1.5)
-    return result
+    return await asyncio.to_thread(_do_restart)
 
 
 def resolve_cd_command(command: str, current_cwd: Path) -> Optional[Path]:

@@ -821,8 +821,41 @@ async function selectSession(sessionId) {
 }
 
 function updateTokenCounter(session) {
+  const counterEl = $("#token-counter");
+  const handoffBtn = $("#btn-handoff-session");
+  if (!counterEl) return;
+
   const total = (session.total_input_tokens || 0) + (session.total_output_tokens || 0);
-  $("#token-counter").textContent = `${total.toLocaleString()} tok`;
+  // Prefer the latest turn's prompt+output usage for actual context window fill,
+  // falling back to cumulative session total when per-turn usage isn't present.
+  let latestCtx = 0;
+  for (let i = (state.messages || []).length - 1; i >= 0; i -= 1) {
+    const u = state.messages[i]?.usage;
+    if (u && (u.input_tokens || u.total_tokens)) {
+      latestCtx = u.total_tokens || (u.input_tokens || 0) + (u.output_tokens || 0);
+      break;
+    }
+  }
+  const activeCtx = latestCtx > 0 ? latestCtx : total;
+  const threshold = Math.max(4096, Number(state.settings?.compaction_threshold) || 28000);
+  const ratio = activeCtx / threshold;
+
+  counterEl.classList.remove("ctx-warn", "ctx-high");
+  if (handoffBtn) handoffBtn.classList.remove("handoff-nudge");
+
+  if (ratio >= 0.95) {
+    counterEl.classList.add("ctx-high");
+    if (handoffBtn) handoffBtn.classList.add("handoff-nudge");
+    counterEl.textContent = `${total.toLocaleString()} tok · high ctx`;
+    counterEl.title = `Context (~${activeCtx.toLocaleString()} tok) is near your compaction threshold (${threshold.toLocaleString()}). Local tok/s slows down at large contexts — click Continue in New Session to hand off.`;
+  } else if (ratio >= 0.72) {
+    counterEl.classList.add("ctx-warn");
+    counterEl.textContent = `${total.toLocaleString()} tok · large ctx`;
+    counterEl.title = `Context (~${activeCtx.toLocaleString()} tok) is growing large (threshold: ${threshold.toLocaleString()}). Use Continue in New Session if generation slows down.`;
+  } else {
+    counterEl.textContent = `${total.toLocaleString()} tok`;
+    counterEl.title = `Session token usage (auto-compaction threshold: ${threshold.toLocaleString()} tok)`;
+  }
 }
 
 /* ---------- WebSocket Streaming & Mobile Resume ---------- */
@@ -1007,11 +1040,24 @@ function handleWsEvent(ev) {
     case "tool_call": {
       if (!state.streamDraft) return;
       state.streamDraft.tool_calls.push(ev.tool_call);
+      const tname = (ev.tool_call?.name || "tool").toLowerCase();
       showActivityBar(`Running ${ev.tool_call?.name || "tool"}…`, "active");
       scheduleStreamRender();
-      refreshFileTree();
-      refreshGitView();
-      refreshReviewView();
+      const readOnlyTools = new Set([
+        "view_file",
+        "read_file",
+        "list_dir",
+        "find_by_name",
+        "grep_search",
+        "git_status",
+        "git_diff",
+        "list_studio_projects",
+        "read_other_project_memory",
+        "peek_other_project_files",
+      ]);
+      if (!readOnlyTools.has(tname)) {
+        scheduleWorkspaceRefresh();
+      }
       break;
     }
     case "text_delta": {
@@ -1546,6 +1592,17 @@ function sendPrompt() {
 }
 
 /* ---------- Workspace Files & Git Inspector ---------- */
+
+let _workspaceRefreshTimer = null;
+function scheduleWorkspaceRefresh(delayMs = 800) {
+  if (_workspaceRefreshTimer) clearTimeout(_workspaceRefreshTimer);
+  _workspaceRefreshTimer = setTimeout(() => {
+    _workspaceRefreshTimer = null;
+    refreshFileTree();
+    refreshGitView();
+    refreshReviewView();
+  }, delayMs);
+}
 
 async function refreshFileTree() {
   if (!state.activeProjectId) return;
@@ -3129,6 +3186,18 @@ function bindEvents() {
       if (activate) {
         $("#profile-model-name").value = modelName;
         syncCurrentProfileEdits();
+        if (res.cleared_proxy_params) {
+          populateModelParamFields({});
+          if (state.settings) {
+            state.settings.model_params = {};
+          }
+        }
+        try {
+          state.health = await fetch("/api/health").then((r) => r.json());
+          updateHeaderBadges();
+        } catch (_e) {
+          // ignore transient health refresh error
+        }
       }
       if (statusEl) statusEl.textContent = res.message || `Built ${modelName}`;
       showToast(res.message || `Built ${modelName}`);

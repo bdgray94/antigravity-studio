@@ -867,7 +867,7 @@ async def api_project_tree(
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
     try:
-        tree = list_workspace_tree(proj["path"], dir)
+        tree = await asyncio.to_thread(list_workspace_tree, proj["path"], dir)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     return {"root": proj["path"], "entries": tree}
@@ -883,7 +883,7 @@ async def api_read_file(
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
     try:
-        return read_workspace_file(proj["path"], path)
+        return await asyncio.to_thread(read_workspace_file, proj["path"], path)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except FileNotFoundError as exc:
@@ -902,7 +902,9 @@ async def api_write_file(
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
     try:
-        return write_workspace_file(proj["path"], req.path, req.content)
+        return await asyncio.to_thread(
+            write_workspace_file, proj["path"], req.path, req.content
+        )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
@@ -915,7 +917,7 @@ async def api_project_git(
     proj = await storage.get_project(project_id)
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
-    return get_git_overview(proj["path"])
+    return await asyncio.to_thread(get_git_overview, proj["path"])
 
 
 # ---------- Review Tab (Agent File Changes & Diffs) ----------
@@ -934,8 +936,10 @@ async def api_project_review(
     proj = await storage.get_project(project_id)
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
-    touched = session_touched_files.get(session_id, {}) if session_id else {}
-    return get_review_changes(proj["path"], agent_touched=touched)
+    touched = dict(session_touched_files.get(session_id, {})) if session_id else {}
+    return await asyncio.to_thread(
+        get_review_changes, proj["path"], agent_touched=touched
+    )
 
 
 @app.get("/api/projects/{project_id}/review/diff")
@@ -948,7 +952,7 @@ async def api_project_review_diff(
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
     try:
-        return get_file_review_diff(proj["path"], path)
+        return await asyncio.to_thread(get_file_review_diff, proj["path"], path)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except Exception as exc:
@@ -965,7 +969,7 @@ async def api_project_review_revert(
     if not proj:
         raise HTTPException(status_code=404, detail="Project not found")
     try:
-        return revert_workspace_file(proj["path"], req.path)
+        return await asyncio.to_thread(revert_workspace_file, proj["path"], req.path)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -1064,13 +1068,27 @@ async def api_ollama_modelfile_create(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     settings.custom_modelfile = req.modelfile[:16000]
+    cleared_proxy_params = False
     if req.activate_profile:
         for prof in settings.profiles:
             if prof.id == settings.active_profile_id:
                 prof.model = req.model_name.strip()
                 break
+        if settings.model_params.has_any_override():
+            # Parameters are now baked into the custom Ollama Modelfile; clear
+            # per-request proxy overrides so Studio talks directly to Ollama and
+            # does not overwrite the Modelfile's PARAMETER directives.
+            settings.model_params = ModelParameters()
+            cleared_proxy_params = True
     save_settings(settings)
+    if req.activate_profile:
+        await agent_manager.close_all()
+        if cleared_proxy_params:
+            result["message"] = (
+                f"{result.get('message', '')} Activated on profile and cleared proxy parameter overrides so the Modelfile's baked parameters apply directly."
+            ).strip()
     result["activated"] = req.activate_profile
+    result["cleared_proxy_params"] = cleared_proxy_params
     return result
 
 
