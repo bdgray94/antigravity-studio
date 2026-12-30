@@ -1922,6 +1922,87 @@ code {
   user-select: none;
 }
 
+/* ---------- Cloud Reviewer (Local Lead + Cloud Verification) ---------- */
+
+.review-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cloud-review-card {
+  margin: 0 12px 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cloud-review-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cloud-review-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cloud-review-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cloud-verdict-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-primary);
+}
+
+.cloud-verdict-pill.verdict-lgtm {
+  background: rgba(34, 197, 94, 0.16);
+  color: #4ade80;
+}
+
+.cloud-verdict-pill.verdict-minor {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+}
+
+.cloud-verdict-pill.verdict-fixes {
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+}
+
+.cloud-verdict-pill.verdict-cutoff {
+  background: rgba(168, 85, 247, 0.18);
+  color: #c084fc;
+}
+
+.cloud-review-body {
+  font-size: 12.5px;
+  line-height: 1.5;
+  max-height: 280px;
+  overflow-y: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .pkg-chip {
   display: inline-flex;
   align-items: center;

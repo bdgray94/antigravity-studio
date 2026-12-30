@@ -1117,6 +1117,30 @@ function handleWsEvent(ev) {
         const snippet = (ev.message?.content || "Response ready").replace(/[#*`]/g, "").trim();
         notifyUser("Response Ready", snippet);
       }
+      const crCfg = state.settings?.cloud_reviewer;
+      if (
+        crCfg &&
+        crCfg.primary_backend &&
+        crCfg.primary_backend !== "off" &&
+        crCfg.auto_review_after_edits &&
+        ev.message?.tool_calls?.length
+      ) {
+        const editTools = new Set([
+          "edit_file",
+          "write_to_file",
+          "write_file",
+          "replace_file_content",
+          "multi_replace_file_content",
+          "apply_patch",
+          "run_command",
+        ]);
+        const didEdit = ev.message.tool_calls.some((tc) =>
+          editTools.has((tc?.name || "").toLowerCase())
+        );
+        if (didEdit) {
+          runCloudReview({ silentStart: true });
+        }
+      }
       break;
     }
     case "turn_cancelled": {
@@ -2001,6 +2025,173 @@ function collectModelParamFields() {
   };
 }
 
+function populateCloudReviewerFields(cr = {}) {
+  const c = cr || {};
+  const setVal = (sel, val) => {
+    const el = $(sel);
+    if (el) el.value = val !== null && val !== undefined ? String(val) : "";
+  };
+  setVal("#cr-primary-backend", c.primary_backend || "agy_cli");
+  setVal("#cr-backup-backend", c.backup_backend || "gemini_api");
+  if ($("#cr-auto-review")) $("#cr-auto-review").checked = Boolean(c.auto_review_after_edits);
+  setVal("#cr-agy-path", c.agy_cli_path || "agy");
+  setVal("#cr-agy-model", c.agy_cli_model || "");
+  setVal("#cr-gemini-key", c.gemini_api_key || "");
+  setVal("#cr-gemini-model", c.gemini_model || "gemini-2.5-flash");
+  setVal("#cr-openai-base-url", c.openai_base_url || "https://openrouter.ai/api/v1");
+  setVal("#cr-openai-key", c.openai_api_key || "");
+  setVal("#cr-openai-model", c.openai_model || "meta-llama/llama-3.3-70b-instruct:free");
+  setVal("#cr-max-diff-chars", c.max_diff_chars ?? 12000);
+  setVal("#cr-max-output-tokens", c.max_output_tokens ?? 1024);
+  setVal("#cr-daily-limit", c.daily_review_limit ?? 25);
+}
+
+function collectCloudReviewerFields() {
+  return {
+    primary_backend: $("#cr-primary-backend")?.value || "agy_cli",
+    backup_backend: $("#cr-backup-backend")?.value || "gemini_api",
+    auto_review_after_edits: Boolean($("#cr-auto-review")?.checked),
+    agy_cli_path: ($("#cr-agy-path")?.value || "agy").trim() || "agy",
+    agy_cli_model: ($("#cr-agy-model")?.value || "").trim(),
+    agy_cli_extra_args: "",
+    gemini_api_key: ($("#cr-gemini-key")?.value || "").trim(),
+    gemini_model: ($("#cr-gemini-model")?.value || "gemini-2.5-flash").trim() || "gemini-2.5-flash",
+    openai_base_url: ($("#cr-openai-base-url")?.value || "https://openrouter.ai/api/v1").trim(),
+    openai_api_key: ($("#cr-openai-key")?.value || "").trim(),
+    openai_model: ($("#cr-openai-model")?.value || "").trim(),
+    max_diff_chars: Math.max(2000, parseInt($("#cr-max-diff-chars")?.value, 10) || 12000),
+    max_output_tokens: Math.max(256, parseInt($("#cr-max-output-tokens")?.value, 10) || 1024),
+    daily_review_limit: Math.max(0, parseInt($("#cr-daily-limit")?.value, 10) || 0),
+  };
+}
+
+let _lastCloudReview = null;
+let _cloudReviewInFlight = false;
+
+function renderCloudReviewCard(res) {
+  const card = $("#cloud-review-card");
+  const verdictEl = $("#cloud-review-verdict");
+  const metaEl = $("#cloud-review-meta");
+  const bodyEl = $("#cloud-review-body");
+  const sendBtn = $("#btn-cloud-send-fixes");
+  if (!card || !verdictEl || !metaEl || !bodyEl) return;
+
+  _lastCloudReview = res;
+  card.classList.remove("hidden");
+
+  const verdict = String(res?.verdict || (res?.ok ? "REVIEWED" : "ERROR")).toUpperCase();
+  verdictEl.textContent = verdict;
+  verdictEl.className = "cloud-verdict-pill";
+  if (verdict === "LGTM") verdictEl.classList.add("verdict-lgtm");
+  else if (verdict === "MINOR ISSUES") verdictEl.classList.add("verdict-minor");
+  else if (verdict === "NEEDS FIXES") verdictEl.classList.add("verdict-fixes");
+  else if (verdict === "QUOTA CUTOFF" || res?.quota_exhausted) verdictEl.classList.add("verdict-cutoff");
+
+  const metaParts = [];
+  if (res?.backend_label) {
+    metaParts.push(res.fallback_used ? `${res.backend_label} (backup)` : res.backend_label);
+  }
+  if (res?.model_used) metaParts.push(res.model_used);
+  if (res?.est_input_tokens) metaParts.push(`~${res.est_input_tokens.toLocaleString()} in tok`);
+  if (typeof res?.daily_count === "number") {
+    metaParts.push(
+      res.daily_limit > 0
+        ? `${res.daily_count}/${res.daily_limit} today`
+        : `${res.daily_count} today`
+    );
+  }
+  metaEl.textContent = metaParts.join(" · ");
+
+  if (res?.ok && res?.review_markdown) {
+    const fallbackNote = res.fallback_used && res.primary_error
+      ? `> _Primary reviewer unavailable (${res.primary_error}) — automatically used backup._\n\n`
+      : "";
+    bodyEl.replaceChildren(renderMarkdown(`${fallbackNote}${res.review_markdown}`));
+    if (sendBtn) {
+      sendBtn.classList.toggle("hidden", verdict === "LGTM");
+    }
+  } else {
+    bodyEl.replaceChildren(
+      renderMarkdown(res?.message || "Cloud review did not return a result.")
+    );
+    if (sendBtn) sendBtn.classList.add("hidden");
+  }
+}
+
+async function runCloudReview({ filePath = "", silentStart = false } = {}) {
+  if (!state.activeProjectId) {
+    showToast("Select a project first.");
+    return;
+  }
+  if (_cloudReviewInFlight) {
+    showToast("Cloud review is already running…");
+    return;
+  }
+  _cloudReviewInFlight = true;
+  const btnAll = $("#btn-cloud-review");
+  const btnFile = $("#btn-review-cloud-file");
+  if (btnAll) {
+    btnAll.disabled = true;
+    btnAll.textContent = "☁️ Reviewing…";
+  }
+  if (btnFile) {
+    btnFile.disabled = true;
+    btnFile.textContent = "☁️ …";
+  }
+  if (!silentStart) {
+    showToast(filePath ? `Cloud reviewing ${filePath}…` : "Running Cloud Review on workspace diff…");
+  }
+
+  try {
+    const res = await apiFetch(`/api/projects/${state.activeProjectId}/cloud-review`, {
+      method: "POST",
+      body: JSON.stringify({
+        session_id: state.activeSessionId || undefined,
+        file_path: filePath || "",
+      }),
+    });
+    // Ensure Review list pane is visible so user immediately sees the review card
+    closeReviewDiff();
+    renderCloudReviewCard(res);
+    if (res.ok) {
+      const tag = res.fallback_used ? " (via backup)" : "";
+      showToast(`Cloud Review: ${res.verdict}${tag}`);
+    } else if (res.quota_exhausted) {
+      showToast("Cloud Reviewer quota reached — local agent unaffected");
+    } else {
+      showToast(res.message || "Cloud Review finished");
+    }
+  } catch (err) {
+    showToast(`Cloud Review failed: ${err.message}`);
+  } finally {
+    _cloudReviewInFlight = false;
+    if (btnAll) {
+      btnAll.disabled = false;
+      btnAll.textContent = "☁️ Cloud Review";
+    }
+    if (btnFile) {
+      btnFile.disabled = false;
+      btnFile.textContent = "☁️ Review";
+    }
+  }
+}
+
+function sendCloudReviewFixesToLocalAgent() {
+  if (!_lastCloudReview || !_lastCloudReview.review_markdown) return;
+  const scope = _lastCloudReview.file_path
+    ? ` for \`${_lastCloudReview.file_path}\``
+    : "";
+  const promptText =
+    `Please address the following code review findings${scope}. Apply only the valid fixes and keep changes minimal:\n\n` +
+    `${_lastCloudReview.review_markdown}`;
+  const input = $("#prompt-input");
+  if (!input) return;
+  input.value = promptText;
+  input.focus();
+  if (window.innerWidth <= 960) setMobileView("chat");
+  sendChatMessage();
+}
+
 function renderCommonLibraryChips() {
   const renderList = (containerSel, arr) => {
     const el = $(containerSel);
@@ -2134,6 +2325,26 @@ function openSettingsModal() {
 
   // Model Generation Parameters
   populateModelParamFields(state.settings.model_params || {});
+
+  // Cloud Reviewer (Local Lead + Cloud Verification)
+  populateCloudReviewerFields(state.settings.cloud_reviewer || {});
+  const crStatusEl = $("#cr-host-status");
+  if (crStatusEl) crStatusEl.textContent = "Checking host Antigravity CLI & API keys…";
+  apiFetch("/api/cloud-reviewer/status")
+    .then((st) => {
+      if (!crStatusEl || !st) return;
+      const cliTxt = st.agy_cli_found ? "agy CLI detected" : "agy CLI not found on PATH";
+      const gemTxt = st.gemini_key_present ? "Gemini key ready" : "no Gemini key";
+      const oaiTxt = st.openai_key_present ? "OpenAI-compat key ready" : "no OpenAI-compat key";
+      const capTxt =
+        st.daily_review_limit > 0
+          ? `${st.daily_review_count}/${st.daily_review_limit} reviews today`
+          : `${st.daily_review_count} reviews today`;
+      crStatusEl.textContent = `Host status: ${cliTxt} · ${gemTxt} · ${oaiTxt} · ${capTxt}`;
+    })
+    .catch(() => {
+      if (crStatusEl) crStatusEl.textContent = "";
+    });
 
   // Common Libraries
   const cl = state.settings.common_libraries || {};
@@ -2793,6 +3004,33 @@ function bindEvents() {
     }
   });
 
+  $("#btn-cloud-review")?.addEventListener("click", () => {
+    runCloudReview();
+  });
+
+  $("#btn-review-cloud-file")?.addEventListener("click", () => {
+    if (!state.reviewOpenPath) return;
+    runCloudReview({ filePath: state.reviewOpenPath });
+  });
+
+  $("#btn-cloud-send-fixes")?.addEventListener("click", () => {
+    sendCloudReviewFixesToLocalAgent();
+  });
+
+  $("#btn-cloud-review-dismiss")?.addEventListener("click", () => {
+    $("#cloud-review-card")?.classList.add("hidden");
+  });
+
+  $$(".cr-preset-btn").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const url = btn.dataset.url || "";
+      const model = btn.dataset.model || "";
+      if ($("#cr-openai-base-url")) $("#cr-openai-base-url").value = url;
+      if ($("#cr-openai-model")) $("#cr-openai-model").value = model;
+      showToast(`Applied ${btn.textContent.trim()} preset`);
+    })
+  );
+
   // File viewer actions
   $("#btn-back-to-tree").addEventListener("click", () => {
     $("#file-viewer").classList.add("hidden");
@@ -3311,6 +3549,7 @@ function bindEvents() {
       model_params: collectModelParamFields(),
       custom_modelfile: $("#setting-custom-modelfile").value,
       common_libraries: collectCommonLibrariesDraft(),
+      cloud_reviewer: collectCloudReviewerFields(),
     };
     const newPin = $("#setting-pin").value.trim();
     if (newPin) payload.access_pin = newPin;

@@ -40,9 +40,15 @@ from .agent_service import (
     AgentSessionManager,
     TurnStalledError,
 )
+from .cloud_reviewer import (
+    _today_str as _reviewer_today_str,
+    get_cloud_reviewer_status,
+    run_cloud_review,
+)
 from .config import (
     UPLOADS_DIR,
     AppSettings,
+    CloudReviewerConfig,
     CommonLibrariesConfig,
     McpServerEntry,
     ModelParameters,
@@ -304,6 +310,7 @@ class SettingsUpdateRequest(BaseModel):
     model_params: Optional[ModelParameters] = None
     custom_modelfile: Optional[str] = None
     common_libraries: Optional[CommonLibrariesConfig] = None
+    cloud_reviewer: Optional[CloudReviewerConfig] = None
     access_pin: Optional[str] = None
     demo_mode: Optional[bool] = None
 
@@ -362,6 +369,13 @@ async def update_settings(
         settings.custom_modelfile = req.custom_modelfile[:16000]
     if req.common_libraries is not None:
         settings.common_libraries = req.common_libraries
+    if req.cloud_reviewer is not None:
+        prev_count = settings.cloud_reviewer.daily_review_count
+        prev_date = settings.cloud_reviewer.daily_review_date
+        updated_cr = req.cloud_reviewer
+        updated_cr.daily_review_count = prev_count
+        updated_cr.daily_review_date = prev_date
+        settings.cloud_reviewer = updated_cr
     if req.access_pin is not None:
         settings.access_pin = req.access_pin.strip()
     if req.demo_mode is not None:
@@ -974,6 +988,77 @@ async def api_project_review_revert(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---------- Cloud Reviewer (Local Lead + Cloud Verification) ----------
+
+
+class CloudReviewRequest(BaseModel):
+    session_id: Optional[str] = None
+    file_path: str = ""
+    user_prompt: str = ""
+    assistant_summary: str = ""
+
+
+@app.get("/api/cloud-reviewer/status")
+async def api_cloud_reviewer_status(
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    return await asyncio.to_thread(get_cloud_reviewer_status, settings.cloud_reviewer)
+
+
+@app.post("/api/projects/{project_id}/cloud-review")
+async def api_project_cloud_review(
+    project_id: str,
+    req: CloudReviewRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    user_prompt = (req.user_prompt or "").strip()
+    assistant_summary = (req.assistant_summary or "").strip()
+
+    # Pull the latest user prompt & local assistant reply from the session if not explicitly provided
+    if req.session_id and (not user_prompt or not assistant_summary):
+        try:
+            msgs = await storage.list_messages(req.session_id)
+            for msg in reversed(msgs):
+                if not assistant_summary and msg.get("role") == "assistant" and msg.get("content"):
+                    assistant_summary = str(msg["content"])
+                elif not user_prompt and msg.get("role") == "user" and msg.get("content"):
+                    user_prompt = str(msg["content"])
+                if user_prompt and assistant_summary:
+                    break
+        except Exception:
+            pass
+
+    result = await run_cloud_review(
+        cfg=settings.cloud_reviewer,
+        workspace_path=proj["path"],
+        file_path=req.file_path or "",
+        user_prompt=user_prompt,
+        assistant_summary=assistant_summary,
+    )
+
+    today = _reviewer_today_str()
+    if result.get("ok"):
+        cr = settings.cloud_reviewer
+        if cr.daily_review_date != today:
+            cr.daily_review_date = today
+            cr.daily_review_count = 1
+        else:
+            cr.daily_review_count = max(0, int(cr.daily_review_count or 0)) + 1
+        save_settings(settings)
+
+    result["daily_count"] = (
+        settings.cloud_reviewer.daily_review_count
+        if settings.cloud_reviewer.daily_review_date == today
+        else 0
+    )
+    result["daily_limit"] = max(0, int(settings.cloud_reviewer.daily_review_limit or 0))
+    return result
 
 
 # ---------- Global Memory & Ollama Modelfile Studio ----------

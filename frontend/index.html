@@ -229,10 +229,28 @@
         <div id="review-list-pane" class="review-list-pane">
           <div class="review-toolbar">
             <div id="review-summary-stats" class="review-summary-stats muted small-text">No changes</div>
-            <div class="review-filter-group">
-              <button type="button" class="review-filter-btn active" data-review-filter="all">All</button>
-              <button type="button" class="review-filter-btn" data-review-filter="agent">Agent</button>
+            <div class="review-toolbar-right">
+              <button id="btn-cloud-review" type="button" class="btn btn-secondary btn-xs" title="Verify local LLM changes with your configured Cloud Reviewer (Antigravity CLI / Gemini / OpenRouter)">
+                ☁️ Cloud Review
+              </button>
+              <div class="review-filter-group">
+                <button type="button" class="review-filter-btn active" data-review-filter="all">All</button>
+                <button type="button" class="review-filter-btn" data-review-filter="agent">Agent</button>
+              </div>
             </div>
+          </div>
+          <div id="cloud-review-card" class="cloud-review-card hidden">
+            <div class="cloud-review-header">
+              <div class="cloud-review-title-row">
+                <span id="cloud-review-verdict" class="cloud-verdict-pill">REVIEW</span>
+                <span id="cloud-review-meta" class="muted small-text"></span>
+              </div>
+              <div class="cloud-review-actions">
+                <button id="btn-cloud-send-fixes" type="button" class="btn btn-primary btn-xs hidden" title="Send the cloud reviewer's feedback directly to your local LLM to fix">Send Fixes to Local Agent</button>
+                <button id="btn-cloud-review-dismiss" type="button" class="btn btn-ghost btn-xs" title="Dismiss review">✕</button>
+              </div>
+            </div>
+            <div id="cloud-review-body" class="cloud-review-body md-content"></div>
           </div>
           <div id="review-file-list" class="review-file-list"></div>
         </div>
@@ -243,6 +261,7 @@
             </button>
             <span id="review-diff-filename" class="viewer-filename mono">file.py</span>
             <div class="viewer-actions">
+              <button id="btn-review-cloud-file" type="button" class="btn btn-secondary btn-xs" title="Run Cloud Reviewer on this file's diff only">☁️ Review</button>
               <button id="btn-review-open-editor" type="button" class="btn btn-ghost btn-xs" title="Open in editor">Edit</button>
               <button id="btn-review-ask-agent" type="button" class="btn btn-ghost btn-xs" title="Ask agent about this file">@Ask</button>
               <button id="btn-review-revert" type="button" class="btn btn-danger btn-xs" title="Revert changes to this file">Revert</button>
@@ -531,6 +550,106 @@
               <div class="discover-row">
                 <button id="btn-build-modelfile" type="button" class="btn btn-primary btn-sm">Build Custom Model in Ollama</button>
                 <span id="modelfile-status" class="muted small-text"></span>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <!-- Cloud Reviewer (Local Lead + Cloud Verification) -->
+        <section class="stack-sm">
+          <div class="section-header" style="padding: 0">
+            <span class="section-label">Cloud Reviewer (Local Lead + Cloud Verification)</span>
+          </div>
+          <p class="muted small-text" style="margin:0">
+            Keep your local LLM doing all the heavy coding, and send only compact diffs to a cloud reviewer to catch bugs. If primary quota runs out, Studio automatically falls back to your backup (or stops cleanly with $0 overage).
+          </p>
+          <div id="cr-host-status" class="muted small-text"></div>
+
+          <div class="profile-grid">
+            <div class="field">
+              <label for="cr-primary-backend">Primary Cloud Reviewer</label>
+              <select id="cr-primary-backend" class="input">
+                <option value="off">Off</option>
+                <option value="agy_cli">Antigravity CLI (`agy` — Google AI Pro)</option>
+                <option value="gemini_api">Gemini API (Free Tier / GEMINI_API_KEY)</option>
+                <option value="openai_api">OpenAI-Compatible Free API (OpenRouter / Groq)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="cr-backup-backend">Safety Backup (on quota / rate limit)</label>
+              <select id="cr-backup-backend" class="input">
+                <option value="none">None (just stop cleanly)</option>
+                <option value="gemini_api">Gemini API (Free Tier)</option>
+                <option value="openai_api">OpenAI-Compatible Free API (OpenRouter / Groq)</option>
+                <option value="agy_cli">Antigravity CLI (`agy` — Google AI Pro)</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="checkbox-row">
+            <input id="cr-auto-review" type="checkbox" />
+            <span>Auto-run Cloud Review after local agent turns that edit files</span>
+          </label>
+
+          <details class="modelfile-box">
+            <summary class="modelfile-summary">Configure Antigravity CLI, Gemini Free Tier, OpenRouter/Groq &amp; Token Caps</summary>
+            <div class="stack-sm" style="margin-top:10px">
+              <div class="profile-grid">
+                <div class="field">
+                  <label for="cr-agy-path">Antigravity CLI Command / Path</label>
+                  <input id="cr-agy-path" class="input mono" type="text" placeholder="agy" />
+                </div>
+                <div class="field">
+                  <label for="cr-agy-model">Antigravity CLI Model (optional)</label>
+                  <input id="cr-agy-model" class="input mono" type="text" placeholder="blank = CLI default (e.g. helium)" />
+                </div>
+              </div>
+
+              <div class="profile-grid">
+                <div class="field">
+                  <label for="cr-gemini-key">Gemini API Key (blank = use host <code>GEMINI_API_KEY</code>)</label>
+                  <input id="cr-gemini-key" class="input mono" type="password" autocomplete="off" placeholder="AIza…" />
+                </div>
+                <div class="field">
+                  <label for="cr-gemini-model">Gemini Model</label>
+                  <input id="cr-gemini-model" class="input mono" type="text" placeholder="gemini-2.5-flash" />
+                </div>
+              </div>
+
+              <div class="field">
+                <div class="field-header-row">
+                  <label for="cr-openai-base-url">OpenAI-Compatible Cloud Endpoint</label>
+                  <div class="chip-list">
+                    <button type="button" class="model-chip cr-preset-btn" data-url="https://openrouter.ai/api/v1" data-model="meta-llama/llama-3.3-70b-instruct:free">OpenRouter :free</button>
+                    <button type="button" class="model-chip cr-preset-btn" data-url="https://api.groq.com/openai/v1" data-model="llama-3.3-70b-versatile">Groq Free</button>
+                  </div>
+                </div>
+                <input id="cr-openai-base-url" class="input mono" type="text" placeholder="https://openrouter.ai/api/v1" />
+              </div>
+              <div class="profile-grid">
+                <div class="field">
+                  <label for="cr-openai-key">Cloud API Key</label>
+                  <input id="cr-openai-key" class="input mono" type="password" autocomplete="off" placeholder="sk-or-… or gsk_…" />
+                </div>
+                <div class="field">
+                  <label for="cr-openai-model">Cloud Model ID</label>
+                  <input id="cr-openai-model" class="input mono" type="text" placeholder="meta-llama/llama-3.3-70b-instruct:free" />
+                </div>
+              </div>
+
+              <div class="profile-grid">
+                <div class="field">
+                  <label for="cr-max-diff-chars">Max Diff Chars Sent (~4 chars/tok)</label>
+                  <input id="cr-max-diff-chars" class="input mono" type="number" min="2000" max="60000" step="1000" placeholder="12000" />
+                </div>
+                <div class="field">
+                  <label for="cr-max-output-tokens">Max Reviewer Output Tokens</label>
+                  <input id="cr-max-output-tokens" class="input mono" type="number" min="256" max="4096" step="128" placeholder="1024" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="cr-daily-limit">Daily Cloud Review Hard Cap (<code>0</code> = unlimited; auto-resets daily)</label>
+                <input id="cr-daily-limit" class="input mono" type="number" min="0" max="500" step="5" placeholder="25" />
               </div>
             </div>
           </details>

@@ -92,6 +92,35 @@ class CommonLibrariesConfig(BaseModel):
         )
 
 
+class CloudReviewerConfig(BaseModel):
+    """Optional cloud verification reviewer that checks local LLM diffs with automatic fallback."""
+
+    primary_backend: Literal["off", "agy_cli", "gemini_api", "openai_api"] = "agy_cli"
+    backup_backend: Literal["none", "agy_cli", "gemini_api", "openai_api"] = "gemini_api"
+    auto_review_after_edits: bool = False
+
+    # Antigravity CLI (uses signed-in Google AI Pro / Antigravity plan quota)
+    agy_cli_path: str = "agy"
+    agy_cli_model: str = ""
+    agy_cli_extra_args: str = ""
+
+    # Google AI Studio free-tier Gemini API (hard-stops on 429 when no billing attached)
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+
+    # OpenAI-compatible free-tier API (OpenRouter :free, Groq, GitHub Models, etc.)
+    openai_base_url: str = "https://openrouter.ai/api/v1"
+    openai_api_key: str = ""
+    openai_model: str = "meta-llama/llama-3.3-70b-instruct:free"
+
+    # Token & quota guardrails
+    max_diff_chars: int = 12000
+    max_output_tokens: int = 1024
+    daily_review_limit: int = 25
+    daily_review_count: int = 0
+    daily_review_date: str = ""
+
+
 class AppSettings(BaseModel):
     """Top-level persistent settings for Antigravity Studio."""
 
@@ -121,6 +150,7 @@ class AppSettings(BaseModel):
     model_params: ModelParameters = Field(default_factory=ModelParameters)
     custom_modelfile: str = ""
     common_libraries: CommonLibrariesConfig = Field(default_factory=CommonLibrariesConfig)
+    cloud_reviewer: CloudReviewerConfig = Field(default_factory=CloudReviewerConfig)
     access_pin: str = ""  # Optional PIN for private LAN / Tailscale access
     auth_secret: str = Field(default_factory=lambda: secrets.token_hex(24))
     demo_mode: bool = False
