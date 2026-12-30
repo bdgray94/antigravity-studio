@@ -25,8 +25,10 @@ import httpx
 
 from .config import CloudReviewerConfig
 from .workspace_fs import get_file_review_diff
+from .agent_base import BaseAgent
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
 _QUOTA_PATTERNS = (
     "429",
     "quota",
@@ -52,18 +54,14 @@ REVIEW_SYSTEM_PROMPT = (
     "- Short, concrete instructions the local model can apply immediately (omit if LGTM)."
 )
 
-
 class ReviewerError(RuntimeError):
     """Generic cloud reviewer failure."""
-
 
 class QuotaExhaustedError(ReviewerError):
     """Raised when a cloud reviewer hits rate limits or runs out of free/plan quota."""
 
-
 def _today_str() -> str:
     return datetime.date.today().isoformat()
-
 
 def _looks_like_quota_error(text: str, status_code: int = 0) -> bool:
     if status_code in (402, 429):
@@ -71,10 +69,8 @@ def _looks_like_quota_error(text: str, status_code: int = 0) -> bool:
     low = (text or "").lower()
     return any(pat in low for pat in _QUOTA_PATTERNS)
 
-
 def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text or "")
-
 
 def _extract_verdict(markdown: str) -> str:
     head = (markdown or "")[:400].upper()
@@ -85,7 +81,6 @@ def _extract_verdict(markdown: str) -> str:
     if "LGTM" in head:
         return "LGTM"
     return "REVIEWED"
-
 
 def _run_git_capture(workspace_path: str, args: list[str], timeout: int = 10) -> tuple[int, str]:
     try:
@@ -99,7 +94,6 @@ def _run_git_capture(workspace_path: str, args: list[str], timeout: int = 10) ->
         return proc.returncode, (proc.stdout or "")
     except Exception:
         return 1, ""
-
 
 def build_review_packet(
     workspace_path: str,
@@ -175,12 +169,10 @@ def build_review_packet(
         "packet_text": packet_text,
     }
 
-
 def _effective_daily_count(cfg: CloudReviewerConfig) -> int:
     if cfg.daily_review_date != _today_str():
         return 0
     return max(0, int(cfg.daily_review_count or 0))
-
 
 def get_cloud_reviewer_status(cfg: CloudReviewerConfig) -> dict[str, Any]:
     """Return host availability and daily usage metadata for the Cloud Reviewer UI."""
@@ -199,7 +191,6 @@ def get_cloud_reviewer_status(cfg: CloudReviewerConfig) -> dict[str, Any]:
         "daily_review_limit": max(0, int(cfg.daily_review_limit or 0)),
         "daily_review_date": _today_str(),
     }
-
 
 async def _run_agy_cli_review(
     cfg: CloudReviewerConfig,
@@ -269,7 +260,6 @@ async def _run_agy_cli_review(
     model_label = cfg.agy_cli_model.strip() or "Google AI Pro (default)"
     return stdout_txt, model_label
 
-
 async def _run_gemini_api_review(
     cfg: CloudReviewerConfig,
     packet_text: str,
@@ -308,7 +298,6 @@ async def _run_gemini_api_review(
     if not text:
         raise ReviewerError("Gemini API returned an empty review.")
     return text, model
-
 
 async def _run_openai_api_review(
     cfg: CloudReviewerConfig,
@@ -361,13 +350,11 @@ async def _run_openai_api_review(
         raise ReviewerError("Cloud API returned an empty review.")
     return text, model
 
-
 BACKEND_LABELS = {
     "agy_cli": "Antigravity CLI (Google AI Pro)",
     "gemini_api": "Gemini API (Free Tier)",
     "openai_api": "OpenAI-Compatible Cloud API",
 }
-
 
 async def _invoke_backend(
     backend: str,
@@ -383,122 +370,140 @@ async def _invoke_backend(
         return await _run_openai_api_review(cfg, packet_text)
     raise ReviewerError(f"Unsupported cloud reviewer backend: {backend}")
 
+class CloudReviewer(BaseAgent):
+    """
+    Cloud code reviewer for Local-Lead + Cloud-Verification workflows.
+    Inherits from BaseAgent to support modular agent architecture.
+    """
 
-async def run_cloud_review(
-    cfg: CloudReviewerConfig,
-    workspace_path: str,
-    file_path: str = "",
-    user_prompt: str = "",
-    assistant_summary: str = "",
-) -> dict[str, Any]:
-    """Run a compact cloud review with automatic primary -> backup fallback and quota cutoff."""
-    if cfg.primary_backend == "off":
+    def __init__(self, config: CloudReviewerConfig):
+        super().__init__(config)
+
+    def get_system_prompt(self) -> str:
+        """Returns the system prompt defining the reviewer's persona."""
+        return REVIEW_SYSTEM_PROMPT
+
+    def get_tools(self) -> List[Dict[str, Any]]:
+        """Returns a list of tool definitions available to this agent."""
+        return []
+
+    async def _execute_turn(self, user_input: str, context: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Executes the core logic of the cloud review, including primary/backup 
+        fallback and quota management.
+        """
+        workspace_path = context.get("workspace_path")
+        file_path = context.get("file_path", "")
+        user_prompt = context.get("user_prompt", "")
+        assistant_summary = context.get("assistant_summary", "")
+
+        if self.config.primary_backend == "off":
+            return {
+                "ok": False,
+                "quota_exhausted": False,
+                "verdict": "DISABLED",
+                "message": "Cloud Reviewer is turned off. Enable it in Settings → Cloud Reviewer.",
+            }
+
+        daily_count = _effective_daily_count(self.config)
+        daily_limit = max(0, int(self.config.daily_review_limit or 0))
+        if daily_limit > 0 and daily_count >= daily_limit:
+            return {
+                "ok": False,
+                "quota_exhausted": True,
+                "verdict": "QUOTA CUTOFF",
+                "daily_count": daily_count,
+                "daily_limit": daily_limit,
+                "message": (
+                    f"Daily Cloud Review cap reached ({daily_count}/{daily_limit} today) — "
+                    "stopped automatically so your local agent stays uninterrupted."
+                ),
+            }
+
+        packet = await asyncio.to_thread(
+            build_review_packet,
+            workspace_path,
+            self.config.max_diff_chars,
+            file_path,
+            user_prompt,
+            assistant_summary,
+        )
+        if not packet["has_content"]:
+            return {
+                "ok": False,
+                "quota_exhausted": False,
+                "verdict": "NO CHANGES",
+                "message": "No workspace diff or recent local output found to review.",
+            }
+
+        backends_to_try: list[str] = [self.config.primary_backend]
+        if self.config.backup_backend not in ("none", self.config.primary_backend):
+            backends_to_try.append(self.config.backup_backend)
+
+        primary_error = ""
+        any_quota_error = False
+
+        for idx, backend in enumerate(backends_to_try):
+            try:
+                review_md, model_used = await _invoke_backend(
+                    backend=backend,
+                    cfg=self.config,
+                    workspace_path=workspace_path,
+                    packet_text=packet["packet_text"],
+                )
+                return {
+                    "ok": True,
+                    "quota_exhausted": False,
+                    "backend_used": backend,
+                    "backend_label": BACKEND_LABELS.get(backend, backend),
+                    "model_used": model_used,
+                    "fallback_used": idx > 0,
+                    "primary_error": primary_error if idx > 0 else "",
+                    "verdict": _extract_verdict(review_md),
+                    "review_markdown": review_md,
+                    "diff_chars": packet["diff_chars"],
+                    "truncated": packet["truncated"],
+                    "est_input_tokens": packet["est_input_tokens"],
+                    "file_path": file_path.strip(),
+                }
+            except QuotaExhaustedError as exc:
+                any_quota_error = True
+                if idx == 0:
+                    primary_error = str(exc)
+                else:
+                    return {
+                        "ok": False,
+                        "quota_exhausted": True,
+                        "verdict": "QUOTA CUTOFF",
+                        "primary_error": primary_error,
+                        "message": (
+                            "Cloud reviewer quota exhausted on both primary and backup — "
+                            "stopped cleanly; your local agent is unaffected."
+                        ),
+                    }
+            except Exception as exc:
+                if idx == 0:
+                    primary_error = str(exc)
+                else:
+                    return {
+                        "ok": False,
+                        "quota_exhausted": any_quota_error,
+                        "verdict": "QUOTA CUTOFF" if any_quota_error else "ERROR",
+                        "primary_error": primary_error,
+                        "message": (
+                            f"Primary ({BACKEND_LABELS.get(backends_to_try[0], backends_to_try[0])}) failed: "
+                            f"{primary_error} | Backup ({BACKEND_LABELS.get(backend, backend)}) failed: {exc}"
+                        ),
+                    }
+
         return {
             "ok": False,
-            "quota_exhausted": False,
-            "verdict": "DISABLED",
-            "message": "Cloud Reviewer is turned off. Enable it in Settings → Cloud Reviewer.",
-        }
-
-    daily_count = _effective_daily_count(cfg)
-    daily_limit = max(0, int(cfg.daily_review_limit or 0))
-    if daily_limit > 0 and daily_count >= daily_limit:
-        return {
-            "ok": False,
-            "quota_exhausted": True,
-            "verdict": "QUOTA CUTOFF",
-            "daily_count": daily_count,
-            "daily_limit": daily_limit,
+            "quota_exhausted": any_quota_error,
+            "verdict": "QUOTA CUTOFF" if any_quota_error else "ERROR",
+            "primary_error": primary_error,
             "message": (
-                f"Daily Cloud Review cap reached ({daily_count}/{daily_limit} today) — "
-                "stopped automatically so your local agent stays uninterrupted."
+                f"{primary_error} (Cloud reviewer stopped cleanly — local agent unaffected.)"
+                if any_quota_error
+                else (primary_error or "Cloud review failed.")
             ),
         }
-
-    packet = await asyncio.to_thread(
-        build_review_packet,
-        workspace_path,
-        cfg.max_diff_chars,
-        file_path,
-        user_prompt,
-        assistant_summary,
-    )
-    if not packet["has_content"]:
-        return {
-            "ok": False,
-            "quota_exhausted": False,
-            "verdict": "NO CHANGES",
-            "message": "No workspace diff or recent local output found to review.",
-        }
-
-    backends_to_try: list[str] = [cfg.primary_backend]
-    if cfg.backup_backend not in ("none", cfg.primary_backend):
-        backends_to_try.append(cfg.backup_backend)
-
-    primary_error = ""
-    any_quota_error = False
-
-    for idx, backend in enumerate(backends_to_try):
-        try:
-            review_md, model_used = await _invoke_backend(
-                backend=backend,
-                cfg=cfg,
-                workspace_path=workspace_path,
-                packet_text=packet["packet_text"],
-            )
-            return {
-                "ok": True,
-                "quota_exhausted": False,
-                "backend_used": backend,
-                "backend_label": BACKEND_LABELS.get(backend, backend),
-                "model_used": model_used,
-                "fallback_used": idx > 0,
-                "primary_error": primary_error if idx > 0 else "",
-                "verdict": _extract_verdict(review_md),
-                "review_markdown": review_md,
-                "diff_chars": packet["diff_chars"],
-                "truncated": packet["truncated"],
-                "est_input_tokens": packet["est_input_tokens"],
-                "file_path": file_path.strip(),
-            }
-        except QuotaExhaustedError as exc:
-            any_quota_error = True
-            if idx == 0:
-                primary_error = str(exc)
-            else:
-                return {
-                    "ok": False,
-                    "quota_exhausted": True,
-                    "verdict": "QUOTA CUTOFF",
-                    "primary_error": primary_error,
-                    "message": (
-                        "Cloud reviewer quota exhausted on both primary and backup — "
-                        "stopped cleanly; your local agent is unaffected."
-                    ),
-                }
-        except Exception as exc:
-            if idx == 0:
-                primary_error = str(exc)
-            else:
-                return {
-                    "ok": False,
-                    "quota_exhausted": any_quota_error,
-                    "verdict": "QUOTA CUTOFF" if any_quota_error else "ERROR",
-                    "primary_error": primary_error,
-                    "message": (
-                        f"Primary ({BACKEND_LABELS.get(backends_to_try[0], backends_to_try[0])}) failed: "
-                        f"{primary_error} | Backup ({BACKEND_LABELS.get(backend, backend)}) failed: {exc}"
-                    ),
-                }
-
-    return {
-        "ok": False,
-        "quota_exhausted": any_quota_error,
-        "verdict": "QUOTA CUTOFF" if any_quota_error else "ERROR",
-        "primary_error": primary_error,
-        "message": (
-            f"{primary_error} (Cloud reviewer stopped cleanly — local agent unaffected.)"
-            if any_quota_error
-            else (primary_error or "Cloud review failed.")
-        ),
-    }
