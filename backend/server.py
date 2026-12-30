@@ -1580,6 +1580,8 @@ async def ws_session(
                                 res_usage["agent_role_id"] = chosen_role.id
                                 res_usage["agent_role_name"] = chosen_role.name
                                 res_usage["agent_role_icon"] = chosen_role.icon
+                                if snap.get("orchestration_steps"):
+                                    res_usage["orchestration_steps"] = list(snap["orchestration_steps"])
                                 result["usage"] = res_usage
                         assistant_msg = await storage.add_message(
                             session_id=session_id,

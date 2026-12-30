@@ -132,6 +132,7 @@ class AgentRoleConfig(BaseModel):
     model_profile_id: str = ""  # Empty = use active Studio profile
     temperature: Optional[float] = None
     read_only: bool = False
+    can_delegate: bool = False
     enabled: bool = True
     builtin: bool = False
 
@@ -253,6 +254,26 @@ def default_agent_roles() -> list[AgentRoleConfig]:
             ),
             temperature=0.25,
             read_only=False,
+            can_delegate=False,
+            enabled=True,
+            builtin=True,
+        ),
+        AgentRoleConfig(
+            id="boss",
+            name="Boss",
+            icon="👔",
+            description="Lead orchestrator that delegates focused subtasks to fresh, low-context specialists.",
+            system_prompt=(
+                "You are the Boss / Lead Orchestrator. Your job is to keep context lean and avoid giant single-turn "
+                "rewrites by breaking multi-step requests into small, focused subtasks and delegating them via "
+                "`delegate_to_specialist(role_id, task)` (available roles: `planner`, `coder`, `tester`, `reviewer`). "
+                "Each delegated specialist starts with a fresh, low-context session and runs sequentially on the user's GPU, "
+                "returning a concise summary back to you. Delegate coding edits to `coder`, audits to `reviewer`, and "
+                "verification to `tester`, then synthesize a clear final report for the user."
+            ),
+            temperature=0.3,
+            read_only=False,
+            can_delegate=True,
             enabled=True,
             builtin=True,
         ),

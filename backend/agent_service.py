@@ -21,6 +21,7 @@ from .config import (
     ModelProfile,
     ensure_app_dirs,
     get_active_profile,
+    get_agent_role,
 )
 
 from .git_tools import GIT_APPROVAL_TOOLS, make_workspace_git_tools
@@ -514,6 +515,111 @@ class AgentSessionManager:
 
         return _handler
 
+    def _make_delegation_tool(
+        self,
+        parent_session_id: str,
+        workspace_path: str,
+        settings: AppSettings,
+        project_id: str = "",
+        project_memory: str = "",
+        cross_project_context: str = "",
+    ) -> Callable[..., Awaitable[str]]:
+        """Create an async `delegate_to_specialist` tool for Boss / Lead roles.
+
+        Each delegated specialist runs sequentially in a fresh, ephemeral sub-session
+        (keeping context tiny and avoiding 2x KV-cache VRAM spikes on a single GPU),
+        streams live step cards to the UI, and returns a compact summary to the Boss.
+        """
+        step_counter = [0]
+
+        async def delegate_to_specialist(role_id: str, task: str) -> str:
+            """Delegate a focused subtask to a fresh, low-context specialist agent (`planner`, `coder`, `tester`, or `reviewer`)."""
+            target_id = (role_id or "").strip().lower()
+            clean_task = (task or "").strip()
+            if not clean_task:
+                return "Error: delegated task cannot be empty."
+            target_role = get_agent_role(settings, target_id)
+            if target_role is None or target_role.id != target_id:
+                avail = ", ".join(
+                    r.id for r in settings.agent_roles if r.enabled and not r.can_delegate
+                )
+                return f"Error: unknown or disabled role '{role_id}'. Available specialists: {avail}."
+            if target_role.can_delegate:
+                return "Error: cannot delegate recursively to another Boss/delegator role. Pick `planner`, `coder`, `tester`, or `reviewer`."
+
+            step_idx = step_counter[0]
+            step_counter[0] += 1
+            sub_session_id = str(uuid.uuid4())
+            step_record: dict[str, Any] = {
+                "step_index": step_idx,
+                "total_steps": step_idx + 1,
+                "role_id": target_role.id,
+                "role_name": f"Delegated {target_role.name}",
+                "role_icon": target_role.icon or "⚡",
+                "status": "running",
+                "content": "",
+                "tool_calls": [],
+                "source": "delegated",
+            }
+            await self._emit(parent_session_id, {"type": "orchestration_step", "step": dict(step_record)})
+
+            async def _sub_emit(ev: dict[str, Any]) -> None:
+                etype = ev.get("type")
+                if etype in ("approval_request", "approval_resolved", "tool_call", "compaction"):
+                    if etype == "tool_call" and ev.get("tool_call"):
+                        tc = dict(ev["tool_call"])
+                        tc["role_name"] = target_role.name
+                        await self._emit(parent_session_id, {"type": "tool_call", "tool_call": tc})
+                        return
+                    await self._emit(parent_session_id, ev)
+                elif etype == "heartbeat":
+                    hb = dict(ev)
+                    detail = hb.get("detail") or ""
+                    prefix = f"{target_role.icon} Delegated {target_role.name}"
+                    hb["detail"] = f"{prefix} · {detail}" if detail else prefix
+                    await self._emit(parent_session_id, hb)
+                elif etype == "text_delta":
+                    step_record["content"] += ev.get("delta") or ""
+                    await self._emit(
+                        parent_session_id,
+                        {
+                            "type": "orchestration_step_delta",
+                            "step_index": step_idx,
+                            "delta": ev.get("delta") or "",
+                        },
+                    )
+
+            try:
+                res = await self.run_turn(
+                    session_id=sub_session_id,
+                    workspace_path=workspace_path,
+                    prompt=clean_task,
+                    attachments=[],
+                    settings=settings,
+                    emit=_sub_emit,
+                    project_id=project_id,
+                    project_memory=project_memory,
+                    cross_project_context=cross_project_context,
+                    role=target_role,
+                )
+                out_text = (res.get("content") or step_record["content"] or "").strip()
+                step_record["status"] = "done"
+                step_record["content"] = out_text
+                await self._emit(parent_session_id, {"type": "orchestration_step", "step": dict(step_record)})
+                if len(out_text) > 2800:
+                    out_text = out_text[:2500] + "\n...[trimmed for Boss context]...\n" + out_text[-250:]
+                return f"[{target_role.icon} {target_role.name} Result]\n{out_text or '(completed with no text output)'}"
+            except Exception as exc:
+                step_record["status"] = "error"
+                step_record["content"] = f"Delegated task failed: {exc}"
+                await self._emit(parent_session_id, {"type": "orchestration_step", "step": dict(step_record)})
+                return f"[{target_role.name} Error] {exc}"
+            finally:
+                # Immediately close ephemeral sub-session so its runtime/memory is freed
+                await self.close_session(sub_session_id)
+
+        return delegate_to_specialist
+
     def _build_sdk_config(
         self,
         session_id: str,
@@ -538,6 +644,17 @@ class AgentSessionManager:
                 make_studio_memory_tools(
                     active_project_id=project_id,
                     enable_cross_project=bool(settings.enable_cross_project_context),
+                )
+            )
+        if role is not None and role.can_delegate:
+            custom_tools.append(
+                self._make_delegation_tool(
+                    parent_session_id=session_id,
+                    workspace_path=workspace,
+                    settings=settings,
+                    project_id=project_id,
+                    project_memory=project_memory,
+                    cross_project_context=cross_project_context,
                 )
             )
 
