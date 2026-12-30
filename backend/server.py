@@ -47,6 +47,7 @@ from .cloud_reviewer import (
 )
 from .config import (
     UPLOADS_DIR,
+    AgentRoleConfig,
     AppSettings,
     CloudReviewerConfig,
     CommonLibrariesConfig,
@@ -55,8 +56,13 @@ from .config import (
     ModelProfile,
     ensure_app_dirs,
     get_active_profile,
+    get_agent_role,
     load_settings,
     save_settings,
+)
+from .orchestrator import (
+    ORCHESTRATION_PIPELINES,
+    run_orchestrated_workflow,
 )
 from .project_setup import (
     build_ollama_modelfile,
@@ -96,6 +102,7 @@ BOOT_ID = uuid.uuid4().hex[:12]
 agent_manager = AgentSessionManager()
 session_sockets: dict[str, set[WebSocket]] = {}
 active_turns: dict[str, dict[str, Any]] = {}
+active_turn_tasks: dict[str, asyncio.Task[Any]] = {}
 session_last_errors: dict[str, dict[str, Any]] = {}
 session_touched_files: dict[str, dict[str, dict[str, Any]]] = {}
 
@@ -299,6 +306,8 @@ async def network_info(
 class SettingsUpdateRequest(BaseModel):
     active_profile_id: Optional[str] = None
     profiles: Optional[list[ModelProfile]] = None
+    agent_roles: Optional[list[AgentRoleConfig]] = None
+    default_agent_role_id: Optional[str] = None
     auto_approve_commands: Optional[bool] = None
     lightweight_preset: Optional[bool] = None
     compaction_threshold: Optional[int] = None
@@ -340,6 +349,10 @@ async def update_settings(
         settings.active_profile_id = req.active_profile_id
     if req.profiles is not None:
         settings.profiles = req.profiles
+    if req.agent_roles is not None:
+        settings.agent_roles = req.agent_roles
+    if req.default_agent_role_id is not None:
+        settings.default_agent_role_id = req.default_agent_role_id.strip() or "coder"
     if req.auto_approve_commands is not None:
         settings.auto_approve_commands = req.auto_approve_commands
     if req.lightweight_preset is not None:
@@ -395,6 +408,18 @@ async def update_settings(
     data["sdk_available"] = SDK_AVAILABLE
     data["new_token"] = _compute_token(settings)
     return data
+
+
+@app.get("/api/agents")
+async def api_list_agents(
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    """Return configured specialist agent roles and team orchestration pipelines."""
+    return {
+        "default_role_id": settings.default_agent_role_id or "coder",
+        "roles": [r.model_dump() for r in settings.agent_roles],
+        "pipelines": ORCHESTRATION_PIPELINES,
+    }
 
 
 async def _probe_ollama_ps(base_url: str) -> Optional[list[dict[str, Any]]]:
@@ -1227,12 +1252,14 @@ def _inject_model_params(body: dict[str, Any], params: ModelParameters, is_ollam
 
 
 @app.api_route("/api/llm-proxy/{profile_id}/v1/{path:path}", methods=["GET", "POST"])
+@app.api_route("/api/llm-proxy/{profile_id}/r/{role_id}/v1/{path:path}", methods=["GET", "POST"])
 async def api_llm_proxy(
     profile_id: str,
     path: str,
     request: Request,
+    role_id: Optional[str] = None,
 ) -> Response:
-    """Loopback-only OpenAI-compatible proxy that injects user model parameters (temperature, top_p, etc.)."""
+    """Loopback-only OpenAI-compatible proxy that injects user/role model parameters (temperature, top_p, etc.)."""
     client_host = request.client.host if request.client else ""
     if client_host not in ("127.0.0.1", "::1", "localhost"):
         raise HTTPException(status_code=403, detail="LLM parameter proxy is loopback-only.")
@@ -1249,6 +1276,12 @@ async def api_llm_proxy(
     if request.url.query:
         upstream_url = f"{upstream_url}?{request.url.query}"
 
+    effective_params = settings.model_params.model_copy()
+    if role_id:
+        role_cfg = get_agent_role(settings, role_id)
+        if role_cfg is not None and role_cfg.temperature is not None:
+            effective_params.temperature = role_cfg.temperature
+
     is_ollama = ":11434" in upstream_base or "ollama" in (profile.name or "").lower()
     raw_body = await request.body()
     is_streaming = False
@@ -1258,7 +1291,7 @@ async def api_llm_proxy(
             payload = json.loads(raw_body.decode("utf-8"))
             if isinstance(payload, dict):
                 is_streaming = bool(payload.get("stream"))
-                payload = _inject_model_params(payload, settings.model_params, is_ollama=is_ollama)
+                payload = _inject_model_params(payload, effective_params, is_ollama=is_ollama)
                 raw_body = json.dumps(payload).encode("utf-8")
         except Exception:
             pass
@@ -1375,12 +1408,19 @@ async def ws_session(
 
             if msg_type == "cancel":
                 cancelled = await agent_manager.cancel_turn(session_id)
+                bg_task = active_turn_tasks.get(session_id)
+                if bg_task and not bg_task.done():
+                    bg_task.cancel()
+                    cancelled = True
                 await broadcast_session_event(
                     session_id, {"type": "turn_cancelled", "cancelled": cancelled}
                 )
                 continue
 
             if msg_type == "reset_runtime":
+                bg_task = active_turn_tasks.pop(session_id, None)
+                if bg_task and not bg_task.done():
+                    bg_task.cancel()
                 await agent_manager.cancel_turn(session_id)
                 await agent_manager.close_session(session_id)
                 active_turns.pop(session_id, None)
@@ -1393,6 +1433,9 @@ async def ws_session(
             if msg_type == "chat":
                 prompt = str(data.get("prompt", "")).strip()
                 attachments = data.get("attachments") or []
+                req_role_id = str(data.get("agent_role_id") or "").strip()
+                req_pipeline_id = str(data.get("orchestration_pipeline") or "").strip()
+                req_use_cloud_rev = bool(data.get("use_cloud_reviewer", False))
                 if not prompt and not attachments:
                     continue
                 if not prompt:
@@ -1422,15 +1465,35 @@ async def ws_session(
                     session_id, {"type": "user_message", "message": user_msg}
                 )
                 session_last_errors.pop(session_id, None)
+
+                current_settings_pre = load_settings()
+                selected_role_pre = get_agent_role(current_settings_pre, req_role_id or None)
+                turn_role_meta = (
+                    {
+                        "agent_role_id": "orchestrator",
+                        "agent_role_name": f"Team ({req_pipeline_id})",
+                        "agent_role_icon": "🤖",
+                    }
+                    if req_pipeline_id
+                    else {
+                        "agent_role_id": selected_role_pre.id if selected_role_pre else "coder",
+                        "agent_role_name": selected_role_pre.name if selected_role_pre else "Coder",
+                        "agent_role_icon": selected_role_pre.icon if selected_role_pre else "⚡",
+                    }
+                )
                 turn_snapshot: dict[str, Any] = {
                     "running": True,
                     "content": "",
                     "thoughts": "",
                     "tool_calls": [],
+                    "orchestration_steps": [],
+                    "role_meta": turn_role_meta,
                     "last_heartbeat": None,
                 }
                 active_turns[session_id] = turn_snapshot
-                await broadcast_session_event(session_id, {"type": "turn_start"})
+                await broadcast_session_event(
+                    session_id, {"type": "turn_start", "role_meta": turn_role_meta}
+                )
 
                 async def _emit_and_track(
                     ev: dict[str, Any],
@@ -1446,6 +1509,19 @@ async def ws_session(
                         _record_agent_touched_file(
                             session_id, project["path"], ev["tool_call"]
                         )
+                    elif etype == "orchestration_step" and ev.get("step"):
+                        step = ev["step"]
+                        sidx = int(step.get("step_index", 0))
+                        while len(snap["orchestration_steps"]) <= sidx:
+                            snap["orchestration_steps"].append({})
+                        snap["orchestration_steps"][sidx] = dict(step)
+                    elif etype == "orchestration_step_delta":
+                        sidx = int(ev.get("step_index", 0))
+                        if 0 <= sidx < len(snap["orchestration_steps"]):
+                            snap["orchestration_steps"][sidx]["content"] = (
+                                snap["orchestration_steps"][sidx].get("content", "")
+                                + (ev.get("delta") or "")
+                            )
                     elif etype == "heartbeat":
                         snap["last_heartbeat"] = ev
                     await broadcast_session_event(session_id, ev)
@@ -1456,6 +1532,9 @@ async def ws_session(
                     p: str = prompt,
                     atts: list[dict[str, Any]] = attachments,
                     snap: dict[str, Any] = turn_snapshot,
+                    role_id_arg: str = req_role_id,
+                    pipeline_id_arg: str = req_pipeline_id,
+                    use_cloud_arg: bool = req_use_cloud_rev,
                 ) -> None:
                     current_settings = load_settings()
                     latest_proj = await storage.get_project(project["id"])
@@ -1467,17 +1546,41 @@ async def ws_session(
                             project["id"], all_projs
                         )
                     try:
-                        result = await agent_manager.run_turn(
-                            session_id=session_id,
-                            workspace_path=project["path"],
-                            prompt=p,
-                            attachments=atts,
-                            settings=current_settings,
-                            emit=_emit_and_track,
-                            project_id=project["id"],
-                            project_memory=proj_memory,
-                            cross_project_context=cross_ctx,
-                        )
+                        if pipeline_id_arg:
+                            result = await run_orchestrated_workflow(
+                                agent_manager=agent_manager,
+                                session_id=session_id,
+                                workspace_path=project["path"],
+                                prompt=p,
+                                attachments=atts,
+                                settings=current_settings,
+                                emit=_emit_and_track,
+                                pipeline_id=pipeline_id_arg,
+                                project_id=project["id"],
+                                project_memory=proj_memory,
+                                cross_project_context=cross_ctx,
+                                use_cloud_reviewer=use_cloud_arg,
+                            )
+                        else:
+                            chosen_role = get_agent_role(current_settings, role_id_arg or None)
+                            result = await agent_manager.run_turn(
+                                session_id=session_id,
+                                workspace_path=project["path"],
+                                prompt=p,
+                                attachments=atts,
+                                settings=current_settings,
+                                emit=_emit_and_track,
+                                project_id=project["id"],
+                                project_memory=proj_memory,
+                                cross_project_context=cross_ctx,
+                                role=chosen_role,
+                            )
+                            if chosen_role is not None:
+                                res_usage = dict(result.get("usage") or {})
+                                res_usage["agent_role_id"] = chosen_role.id
+                                res_usage["agent_role_name"] = chosen_role.name
+                                res_usage["agent_role_icon"] = chosen_role.icon
+                                result["usage"] = res_usage
                         assistant_msg = await storage.add_message(
                             session_id=session_id,
                             role="assistant",
@@ -1587,8 +1690,9 @@ async def ws_session(
                     finally:
                         if active_turns.get(session_id) is snap:
                             active_turns.pop(session_id, None)
+                        active_turn_tasks.pop(session_id, None)
 
-                asyncio.create_task(_run_turn_bg())
+                active_turn_tasks[session_id] = asyncio.create_task(_run_turn_bg())
 
     except WebSocketDisconnect:
         pass

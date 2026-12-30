@@ -52,6 +52,9 @@ const state = {
     node_packages: [],
     custom_setup_commands: [],
   },
+  selectedRoleId: localStorage.getItem("ag_selected_role") || "coder",
+  selectedPipelineId: localStorage.getItem("ag_selected_pipeline") || "",
+  agentRolesDraft: [],
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -445,6 +448,43 @@ function updateSendShortcutHint() {
   }
 }
 
+function renderComposerAgentBar() {
+  const pillsEl = $("#composer-role-pills");
+  const pipeSel = $("#composer-pipeline-select");
+  const cloudWrap = $("#composer-cloud-rev-wrap");
+  if (!pillsEl) return;
+
+  const roles = (state.settings?.agent_roles || []).filter((r) => r.enabled !== false);
+  if (roles.length && !roles.some((r) => r.id === state.selectedRoleId)) {
+    state.selectedRoleId = state.settings?.default_agent_role_id || roles[0].id;
+  }
+
+  pillsEl.innerHTML = "";
+  for (const role of roles) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `role-pill-btn${role.id === state.selectedRoleId ? " active" : ""}`;
+    btn.title = role.description || role.name;
+    btn.innerHTML = `<span>${escapeHtml(role.icon || "⚡")}</span><span>${escapeHtml(role.name)}</span>`;
+    btn.addEventListener("click", () => {
+      state.selectedRoleId = role.id;
+      localStorage.setItem("ag_selected_role", role.id);
+      renderComposerAgentBar();
+    });
+    pillsEl.appendChild(btn);
+  }
+
+  if (pipeSel) {
+    pipeSel.value = state.selectedPipelineId || "";
+  }
+  const inTeamMode = Boolean(state.selectedPipelineId);
+  pillsEl.classList.toggle("dimmed", inTeamMode);
+  if (cloudWrap) {
+    const crEnabled = Boolean(state.settings?.cloud_reviewer?.enabled);
+    cloudWrap.classList.toggle("hidden", !inTeamMode || !crEnabled);
+  }
+}
+
 async function loadAllData() {
   const [settings, projects] = await Promise.all([
     apiFetch("/api/settings"),
@@ -453,6 +493,7 @@ async function loadAllData() {
   state.settings = settings;
   state.projects = projects;
   updateSendShortcutHint();
+  renderComposerAgentBar();
   renderProjects();
 
   if (projects.length > 0) {
@@ -738,6 +779,10 @@ function applySessionSnapshot(data, { isResync = false } = {}) {
       content: activeTurn.content || "",
       thoughts: activeTurn.thoughts || "",
       tool_calls: Array.isArray(activeTurn.tool_calls) ? [...activeTurn.tool_calls] : [],
+      orchestration_steps: Array.isArray(activeTurn.orchestration_steps)
+        ? activeTurn.orchestration_steps.map((s) => ({ ...s }))
+        : [],
+      role_meta: activeTurn.role_meta || null,
       streaming: true,
     };
     if (activeTurn.last_heartbeat) {
@@ -1012,12 +1057,39 @@ function handleWsEvent(ev) {
         content: "",
         thoughts: "",
         tool_calls: [],
+        orchestration_steps: [],
+        role_meta: ev.role_meta || null,
         streaming: true,
       };
       updateStreamingButtons();
       showActivityBar("Starting agent session…", "active");
       ensureStreamingRow();
       syncStreamingRow();
+      break;
+    }
+    case "orchestration_step": {
+      if (!state.streamDraft || !ev.step) break;
+      const step = ev.step;
+      const idx = Number(step.step_index || 0);
+      if (!Array.isArray(state.streamDraft.orchestration_steps)) {
+        state.streamDraft.orchestration_steps = [];
+      }
+      state.streamDraft.orchestration_steps[idx] = { ...step };
+      showActivityBar(
+        `${step.role_icon || "🤖"} ${step.role_name || "Agent"} (${idx + 1}/${step.total_steps || "?"})…`,
+        "active"
+      );
+      scheduleStreamRender();
+      break;
+    }
+    case "orchestration_step_delta": {
+      if (!state.streamDraft) break;
+      const idx = Number(ev.step_index || 0);
+      const steps = state.streamDraft.orchestration_steps || [];
+      if (steps[idx]) {
+        steps[idx].content = (steps[idx].content || "") + (ev.delta || "");
+        scheduleStreamRender();
+      }
       break;
     }
     case "heartbeat": {
@@ -1345,6 +1417,40 @@ function createToolChip(tc) {
   return chip;
 }
 
+function createOrchestrationStepsElement(steps, { openRunning = true } = {}) {
+  const wrap = document.createElement("div");
+  wrap.className = "orch-steps-container";
+  for (const st of steps) {
+    if (!st || !st.role_name) continue;
+    const details = document.createElement("details");
+    details.className = "orch-step-card";
+    details.dataset.status = st.status || "done";
+    if (openRunning && st.status === "running") {
+      details.open = true;
+    }
+    const statusLabel =
+      st.status === "running"
+        ? "Running…"
+        : st.status === "error"
+        ? "Error"
+        : st.source && st.source !== "local"
+        ? `Done · ${st.source}`
+        : "Done ✓";
+    const summary = document.createElement("summary");
+    summary.innerHTML =
+      `<span>${escapeHtml(st.role_icon || "⚡")} ${escapeHtml(st.role_name)} ` +
+      `<span class="muted" style="font-weight:400">(${Number(st.step_index || 0) + 1}/${st.total_steps || steps.length})</span></span>` +
+      `<span class="orch-step-status ${escapeHtml(st.status || "done")}">${escapeHtml(statusLabel)}</span>`;
+    const body = document.createElement("div");
+    body.className = "orch-step-body";
+    body.appendChild(renderMarkdown(st.content || (st.status === "running" ? "_Working…_" : "")));
+    details.appendChild(summary);
+    details.appendChild(body);
+    wrap.appendChild(details);
+  }
+  return wrap;
+}
+
 function createMessageRow(msg, msgKey) {
   const row = document.createElement("div");
   row.className = `message-row ${msg.role}`;
@@ -1366,6 +1472,20 @@ function createMessageRow(msg, msgKey) {
       bubble.appendChild(attRow);
     }
   } else {
+    const usage = msg.usage || {};
+    if (usage.agent_role_name) {
+      const badge = document.createElement("div");
+      badge.className = "msg-role-badge";
+      badge.textContent = `${usage.agent_role_icon || "⚡"} ${usage.agent_role_name}`;
+      bubble.appendChild(badge);
+    }
+
+    if (Array.isArray(usage.orchestration_steps) && usage.orchestration_steps.length) {
+      bubble.appendChild(
+        createOrchestrationStepsElement(usage.orchestration_steps, { openRunning: false })
+      );
+    }
+
     if (msg.thoughts) {
       const details = document.createElement("details");
       details.className = "thought-box";
@@ -1423,6 +1543,9 @@ function createStreamingRow({ thoughtOpen = true } = {}) {
   return {
     row,
     bubble,
+    roleBadge: null,
+    orchHost: null,
+    renderedOrchKey: "",
     thoughtDetails: null,
     thoughtContent: null,
     thoughtDefaultOpen: thoughtOpen,
@@ -1448,6 +1571,32 @@ function syncStreamingRow() {
   const draft = state.streamDraft;
   const dom = state.streamDom;
   if (!draft || !dom) return;
+
+  if (draft.role_meta && draft.role_meta.agent_role_name && !dom.roleBadge) {
+    const badge = document.createElement("div");
+    badge.className = "msg-role-badge";
+    badge.textContent = `${draft.role_meta.agent_role_icon || "⚡"} ${draft.role_meta.agent_role_name}`;
+    dom.bubble.insertBefore(badge, dom.bubble.firstChild);
+    dom.roleBadge = badge;
+  }
+
+  if (Array.isArray(draft.orchestration_steps) && draft.orchestration_steps.length) {
+    const orchKey = JSON.stringify(
+      draft.orchestration_steps.map((s) => [s?.status, s?.content?.length || 0])
+    );
+    if (orchKey !== dom.renderedOrchKey) {
+      dom.renderedOrchKey = orchKey;
+      const newHost = createOrchestrationStepsElement(draft.orchestration_steps, {
+        openRunning: true,
+      });
+      if (dom.orchHost) {
+        dom.orchHost.replaceWith(newHost);
+      } else {
+        dom.bubble.insertBefore(newHost, dom.thoughtDetails || dom.toolsRow || dom.mdHost);
+      }
+      dom.orchHost = newHost;
+    }
+  }
 
   if (draft.thoughts) {
     if (!dom.thoughtDetails) {
@@ -1483,10 +1632,15 @@ function syncStreamingRow() {
     dom.renderedToolCount = draft.tool_calls.length;
   }
 
-  const nextContent = draft.content || "…";
+  const hasOrchSteps = Array.isArray(draft.orchestration_steps) && draft.orchestration_steps.length > 0;
+  const nextContent = draft.content || (hasOrchSteps ? "" : "…");
   if (nextContent !== dom.renderedContent) {
     dom.renderedContent = nextContent;
-    dom.mdHost.replaceChildren(renderMarkdown(nextContent));
+    if (nextContent) {
+      dom.mdHost.replaceChildren(renderMarkdown(nextContent));
+    } else {
+      dom.mdHost.innerHTML = "";
+    }
   }
 
   if (state.autoScroll && !state.scrollingToBottom) {
@@ -1602,11 +1756,21 @@ function sendPrompt() {
   state.autoScroll = true;
   state.scrollingToBottom = false;
 
+  const pipelineId = state.selectedPipelineId || "";
+  const useCloudRev = Boolean(
+    pipelineId &&
+      state.settings?.cloud_reviewer?.enabled &&
+      $("#composer-use-cloud-rev")?.checked
+  );
+
   state.ws.send(
     JSON.stringify({
       type: "chat",
       prompt: prompt || "Please inspect the attached file(s).",
       attachments: state.pendingAttachments,
+      agent_role_id: state.selectedRoleId || "coder",
+      orchestration_pipeline: pipelineId,
+      use_cloud_reviewer: useCloudRev,
     })
   );
   input.value = "";
@@ -2387,12 +2551,90 @@ function openSettingsModal() {
   if (!Array.isArray(state.settings.mcp_servers)) {
     state.settings.mcp_servers = [];
   }
+  state.agentRolesDraft = Array.isArray(state.settings.agent_roles)
+    ? state.settings.agent_roles.map((r) => ({ ...r }))
+    : [];
+  renderAgentRolesEditor();
   renderMcpServers();
   loadHostPathIntoSettings({ scan: false });
   loadHostEnvIntoSettings();
   updateServerVersionInfo();
 
   $("#settings-modal").classList.remove("hidden");
+}
+
+function renderAgentRolesEditor() {
+  const list = $("#agent-roles-list");
+  if (!list) return;
+  list.innerHTML = "";
+  const roles = state.agentRolesDraft || [];
+  const profiles = state.settings?.profiles || [];
+  if (!roles.length) {
+    list.innerHTML = `<p class="muted small-text" style="margin:0">No specialist roles configured.</p>`;
+    return;
+  }
+
+  roles.forEach((role, idx) => {
+    const card = document.createElement("div");
+    card.className = "agent-role-editor-card";
+    const profileOpts = [
+      `<option value="">Use Active Profile</option>`,
+      ...profiles.map(
+        (p) =>
+          `<option value="${escapeHtml(p.id)}" ${role.model_profile_id === p.id ? "selected" : ""}>${escapeHtml(p.name)}</option>`
+      ),
+    ].join("");
+    const removeBtnHtml = role.builtin
+      ? `<span class="muted small-text">built-in</span>`
+      : `<button type="button" class="icon-btn role-del-btn" title="Delete custom role" aria-label="Delete">✕</button>`;
+
+    card.innerHTML = `
+      <div class="agent-role-editor-head">
+        <label class="checkbox-row" style="margin:0; font-weight:600; font-size:13px">
+          <input type="checkbox" class="role-enabled-cb" ${role.enabled !== false ? "checked" : ""} />
+          <span>${escapeHtml(role.icon || "⚡")} ${escapeHtml(role.name)}</span>
+          ${role.read_only ? `<span class="review-agent-tag">read-only</span>` : ""}
+        </label>
+        ${removeBtnHtml}
+      </div>
+      <div class="profile-grid">
+        <div class="field">
+          <label>Pinned Model Profile</label>
+          <select class="input input-xs role-profile-sel">${profileOpts}</select>
+        </div>
+        <div class="field">
+          <label>Temperature Override</label>
+          <input class="input input-xs mono role-temp-input" type="number" min="0" max="2" step="0.05" value="${role.temperature ?? ""}" placeholder="inherit" />
+        </div>
+      </div>
+      <div class="field">
+        <label>Role System Prompt</label>
+        <textarea class="input role-prompt-ta" rows="2">${escapeHtml(role.system_prompt || "")}</textarea>
+      </div>
+    `;
+
+    card.querySelector(".role-enabled-cb").addEventListener("change", (e) => {
+      role.enabled = e.target.checked;
+    });
+    card.querySelector(".role-profile-sel").addEventListener("change", (e) => {
+      role.model_profile_id = e.target.value;
+    });
+    card.querySelector(".role-temp-input").addEventListener("input", (e) => {
+      const raw = e.target.value.trim();
+      role.temperature = raw === "" ? null : Number(raw);
+    });
+    card.querySelector(".role-prompt-ta").addEventListener("input", (e) => {
+      role.system_prompt = e.target.value;
+    });
+    const delBtn = card.querySelector(".role-del-btn");
+    if (delBtn) {
+      delBtn.addEventListener("click", () => {
+        state.agentRolesDraft.splice(idx, 1);
+        renderAgentRolesEditor();
+      });
+    }
+    list.appendChild(card);
+  });
 }
 
 function renderMcpServers() {
@@ -3666,6 +3908,52 @@ function bindEvents() {
     }
   });
 
+  // Multi-Agent Composer Pipeline selector & Custom Role creation
+  $("#composer-pipeline-select")?.addEventListener("change", (e) => {
+    state.selectedPipelineId = e.target.value || "";
+    localStorage.setItem("ag_selected_pipeline", state.selectedPipelineId);
+    renderComposerAgentBar();
+  });
+
+  $("#btn-add-agent-role")?.addEventListener("click", () => {
+    const name = ($("#role-new-name")?.value || "").trim();
+    const icon = ($("#role-new-icon")?.value || "🤖").trim() || "🤖";
+    const promptText = ($("#role-new-prompt")?.value || "").trim();
+    const tempRaw = ($("#role-new-temp")?.value || "").trim();
+    const readOnly = Boolean($("#role-new-readonly")?.checked);
+    if (!name || !promptText) {
+      showToast("Enter both a Role Name and System Prompt.");
+      return;
+    }
+    const slug =
+      name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") || `role-${Date.now()}`;
+    const uniqueId = state.agentRolesDraft.some((r) => r.id === slug)
+      ? `${slug}-${Date.now().toString(36).slice(-4)}`
+      : slug;
+    state.agentRolesDraft.push({
+      id: uniqueId,
+      name,
+      icon,
+      description: promptText.slice(0, 90),
+      system_prompt: promptText,
+      model_profile_id: "",
+      temperature: tempRaw === "" ? null : Number(tempRaw),
+      read_only: readOnly,
+      enabled: true,
+      builtin: false,
+    });
+    $("#role-new-name").value = "";
+    $("#role-new-icon").value = "🤖";
+    $("#role-new-temp").value = "";
+    $("#role-new-prompt").value = "";
+    $("#role-new-readonly").checked = false;
+    renderAgentRolesEditor();
+    showToast(`Added specialist role "${name}" — click Save Settings to apply`);
+  });
+
   $("#btn-save-settings").addEventListener("click", async () => {
     syncCurrentProfileEdits();
     const compactionVal = Math.max(
@@ -3683,6 +3971,7 @@ function bindEvents() {
     const payload = {
       active_profile_id: $("#profile-select").value,
       profiles: state.settings.profiles,
+      agent_roles: state.agentRolesDraft || state.settings.agent_roles || [],
       send_shortcut: $("#setting-send-shortcut").value,
       compaction_threshold: compactionVal,
       stall_timeout_seconds: stallVal,
@@ -3721,6 +4010,7 @@ function bindEvents() {
       updateHeaderBadges();
       updateSendShortcutHint();
       updateMemoryButtonIndicator();
+      renderComposerAgentBar();
       $("#settings-modal").classList.add("hidden");
       showToast("Settings saved");
     } catch (err) {

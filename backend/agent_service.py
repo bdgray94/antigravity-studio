@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from .config import (
     TRAJECTORIES_DIR,
+    AgentRoleConfig,
     AppSettings,
     ModelProfile,
     ensure_app_dirs,
@@ -431,6 +432,7 @@ class AgentSessionManager:
         project_id: str = "",
         project_memory: str = "",
         cross_project_context: str = "",
+        role: Optional[AgentRoleConfig] = None,
     ) -> str:
         return json.dumps(
             {
@@ -452,6 +454,7 @@ class AgentSessionManager:
                 "project_memory": (project_memory or "").strip()[:4000],
                 "cross_project_context": (cross_project_context or "").strip()[:2200],
                 "model_params": settings.model_params.model_dump(),
+                "role": role.model_dump() if role is not None else None,
             },
             sort_keys=True,
         )
@@ -520,6 +523,7 @@ class AgentSessionManager:
         project_id: str = "",
         project_memory: str = "",
         cross_project_context: str = "",
+        role: Optional[AgentRoleConfig] = None,
     ) -> Any:
         ensure_app_dirs()
         workspace = os.path.abspath(os.path.expanduser(workspace_path))
@@ -628,6 +632,16 @@ class AgentSessionManager:
             )
         if settings.enable_cross_project_context and (cross_project_context or "").strip():
             sys_parts.append(cross_project_context.strip()[:2200])
+        if role is not None and role.system_prompt.strip():
+            ro_note = (
+                "\n- **Read-Only Advisory Role:** Do NOT create, edit, or delete files in this role."
+                if role.read_only
+                else ""
+            )
+            sys_parts.append(
+                f"## Active Specialist Role: {role.icon} {role.name}\n"
+                f"{role.system_prompt.strip()}{ro_note}"
+            )
         if sys_parts:
             common_kwargs["system_instructions"] = "\n\n".join(sys_parts)
 
@@ -645,11 +659,17 @@ class AgentSessionManager:
             )
 
         effective_base_url = profile.base_url
-        if settings.model_params.has_any_override() and profile.base_url.strip():
+        has_role_temp = role is not None and role.temperature is not None
+        if (settings.model_params.has_any_override() or has_role_temp) and profile.base_url.strip():
             studio_port = int(os.environ.get("ANTIGRAVITY_STUDIO_PORT", "8765"))
-            effective_base_url = (
-                f"http://127.0.0.1:{studio_port}/api/llm-proxy/{profile.id}/v1"
-            )
+            if has_role_temp and role is not None:
+                effective_base_url = (
+                    f"http://127.0.0.1:{studio_port}/api/llm-proxy/{profile.id}/r/{role.id}/v1"
+                )
+            else:
+                effective_base_url = (
+                    f"http://127.0.0.1:{studio_port}/api/llm-proxy/{profile.id}/v1"
+                )
 
         cfg = LocalOpenAIAgentConfig(
             model=profile.model,
@@ -669,6 +689,7 @@ class AgentSessionManager:
         project_id: str = "",
         project_memory: str = "",
         cross_project_context: str = "",
+        role: Optional[AgentRoleConfig] = None,
     ) -> ActiveSessionRuntime:
         fp = self._fingerprint(
             workspace_path,
@@ -677,6 +698,7 @@ class AgentSessionManager:
             project_id=project_id,
             project_memory=project_memory,
             cross_project_context=cross_project_context,
+            role=role,
         )
         existing = self._sessions.get(session_id)
         if existing and existing.config_fingerprint == fp:
@@ -693,6 +715,7 @@ class AgentSessionManager:
             project_id=project_id,
             project_memory=project_memory,
             cross_project_context=cross_project_context,
+            role=role,
         )
         agent = Agent(cfg)
         await agent.__aenter__()
@@ -716,10 +739,18 @@ class AgentSessionManager:
         project_id: str = "",
         project_memory: str = "",
         cross_project_context: str = "",
+        role: Optional[AgentRoleConfig] = None,
     ) -> dict[str, Any]:
         """Run one agent turn, streaming thoughts, tool calls, and text tokens."""
         self.set_emitter(session_id, emit)
         profile = get_active_profile(settings)
+        if role is not None and role.model_profile_id:
+            pinned = next(
+                (p for p in settings.profiles if p.id == role.model_profile_id),
+                None,
+            )
+            if pinned is not None:
+                profile = pinned
 
         if settings.demo_mode or not SDK_AVAILABLE:
             return await self._run_demo_turn(
@@ -736,7 +767,11 @@ class AgentSessionManager:
             {
                 "type": "heartbeat",
                 "phase": "connecting",
-                "detail": profile.model or profile.name,
+                "detail": (
+                    f"{role.icon} {role.name} · {profile.model or profile.name}"
+                    if role is not None
+                    else (profile.model or profile.name)
+                ),
                 "elapsed_sec": 0,
                 "idle_sec": 0,
                 "state": "active",
@@ -752,6 +787,7 @@ class AgentSessionManager:
             project_id=project_id,
             project_memory=project_memory,
             cross_project_context=cross_project_context,
+            role=role,
         )
 
         async with runtime.lock:

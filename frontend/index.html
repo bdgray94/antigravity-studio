@@ -156,6 +156,22 @@
 
       <!-- Composer -->
       <footer class="composer-wrap">
+        <div id="composer-agent-bar" class="composer-agent-bar">
+          <div id="composer-role-pills" class="composer-role-pills" role="group" aria-label="Specialist Agent Role"></div>
+          <div class="composer-team-controls">
+            <select id="composer-pipeline-select" class="input input-xs composer-pipeline-select" title="Run a single specialist or an orchestrated multi-agent team">
+              <option value="">Single Agent</option>
+              <option value="plan_code_review">🤖 Team: Plan → Code → Review</option>
+              <option value="code_review">🤖 Team: Code → Review</option>
+              <option value="code_test_review">🤖 Team: Code → Test → Review</option>
+              <option value="plan_code_test_review">🤖 Full Team (Plan → Code → Test → Review)</option>
+            </select>
+            <label id="composer-cloud-rev-wrap" class="checkbox-row composer-cloud-rev hidden" title="Use your configured Cloud Reviewer for the Review stage">
+              <input id="composer-use-cloud-rev" type="checkbox" checked />
+              <span>Cloud Rev</span>
+            </label>
+          </div>
+        </div>
         <div id="composer-chips" class="composer-chips hidden"></div>
         <form id="composer-form" class="composer-box">
           <label class="icon-btn attach-btn" title="Attach image or file">
@@ -762,6 +778,33 @@
             <input id="setting-demo-mode" type="checkbox" />
             <span>Preview / Demo Mode (simulate responses when Ollama/MLX is offline)</span>
           </label>
+        </section>
+
+        <!-- Specialist Agent Roster (Multi-Agent) -->
+        <section class="stack-sm">
+          <div class="section-header" style="padding: 0">
+            <span class="section-label">Specialist Agent Roster (Multi-Agent)</span>
+          </div>
+          <p class="muted small-text" style="margin:0">
+            Customize your specialist agents (Coder, Planner, Reviewer, Tester) or add new roles. Each role can have its own system prompt, temperature override, and optional pinned model profile.
+          </p>
+          <div id="agent-roles-list" class="stack-sm"></div>
+          <div class="mcp-add-box stack-sm">
+            <strong class="small-text">Add Custom Specialist Role</strong>
+            <div class="profile-grid">
+              <input id="role-new-name" class="input" type="text" placeholder="Role Name (e.g. Docs Writer)" />
+              <input id="role-new-icon" class="input" type="text" placeholder="Icon (e.g. 📝)" value="🤖" />
+              <input id="role-new-temp" class="input mono" type="number" min="0" max="2" step="0.05" placeholder="Temp override (optional)" />
+              <label class="checkbox-row" style="margin:0">
+                <input id="role-new-readonly" type="checkbox" />
+                <span>Read-only advisory role</span>
+              </label>
+            </div>
+            <textarea id="role-new-prompt" class="input" rows="2" placeholder="Role system prompt instructions…"></textarea>
+            <div class="discover-row">
+              <button id="btn-add-agent-role" type="button" class="btn btn-secondary btn-sm">Add Specialist Role</button>
+            </div>
+          </div>
         </section>
 
         <!-- MCP Servers -->

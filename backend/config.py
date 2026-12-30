@@ -121,11 +121,28 @@ class CloudReviewerConfig(BaseModel):
     daily_review_date: str = ""
 
 
+class AgentRoleConfig(BaseModel):
+    """A specialist agent role in the multi-agent roster."""
+
+    id: str
+    name: str
+    icon: str = "⚡"
+    description: str = ""
+    system_prompt: str = ""
+    model_profile_id: str = ""  # Empty = use active Studio profile
+    temperature: Optional[float] = None
+    read_only: bool = False
+    enabled: bool = True
+    builtin: bool = False
+
+
 class AppSettings(BaseModel):
     """Top-level persistent settings for Antigravity Studio."""
 
     active_profile_id: str = "mac-mlx"
     profiles: list[ModelProfile] = Field(default_factory=list)
+    agent_roles: list[AgentRoleConfig] = Field(default_factory=list)
+    default_agent_role_id: str = "coder"
     auto_approve_commands: bool = False
     lightweight_preset: bool = True
     compaction_threshold: int = 28000
@@ -220,6 +237,75 @@ def ensure_app_dirs() -> None:
         directory.mkdir(parents=True, exist_ok=True)
 
 
+def default_agent_roles() -> list[AgentRoleConfig]:
+    """Return built-in specialist agent roles for single-role and orchestrated team workflows."""
+    return [
+        AgentRoleConfig(
+            id="coder",
+            name="Coder",
+            icon="⚡",
+            description="Makes surgical, verified code edits without breaking existing functionality.",
+            system_prompt=(
+                "You are the Coder specialist. Make minimal, surgical edits to implement the request. "
+                "NEVER overwrite existing working files with placeholder stubs or `# Implementation logic here`. "
+                "Preserve existing public APIs, imports, and comments unless explicitly asked to change them. "
+                "After editing, verify syntax/imports and summarize exact files changed."
+            ),
+            temperature=0.25,
+            read_only=False,
+            enabled=True,
+            builtin=True,
+        ),
+        AgentRoleConfig(
+            id="planner",
+            name="Planner",
+            icon="🧭",
+            description="Inspects the codebase and produces a clear, file-by-file plan before edits.",
+            system_prompt=(
+                "You are the Planner / Architect specialist. Inspect the relevant files first and produce "
+                "a concise, concrete, file-by-file implementation plan listing: (1) exact files to touch, "
+                "(2) existing symbols/contracts that must be preserved, (3) step-by-step edits, and "
+                "(4) how to verify the result. Do NOT modify files in this role."
+            ),
+            temperature=0.35,
+            read_only=True,
+            enabled=True,
+            builtin=True,
+        ),
+        AgentRoleConfig(
+            id="reviewer",
+            name="Reviewer",
+            icon="🔍",
+            description="Audits diffs and files for bugs, broken imports, regressions, and edge cases.",
+            system_prompt=(
+                "You are the Senior Code Reviewer specialist. Inspect the current Git diff and modified files "
+                "for real bugs, broken imports, deleted logic, regressions, security issues, or missing edge cases. "
+                "Start with a clear verdict (`LGTM`, `MINOR ISSUES`, or `NEEDS FIXES`), followed by concrete "
+                "file/symbol findings. Do NOT modify files directly unless asked."
+            ),
+            temperature=0.15,
+            read_only=True,
+            enabled=True,
+            builtin=True,
+        ),
+        AgentRoleConfig(
+            id="tester",
+            name="Tester",
+            icon="🧪",
+            description="Writes targeted tests, runs verification commands, and confirms entrypoints boot.",
+            system_prompt=(
+                "You are the QA & Testing specialist. Verify the workspace changes by checking syntax, "
+                "importing real application entrypoints (not just isolated stubs), running existing tests, "
+                "and writing focused tests for new behavior. Report exact command outputs and any failures."
+            ),
+            temperature=0.2,
+            read_only=False,
+            enabled=True,
+            builtin=True,
+        ),
+    ]
+
+
 def load_settings() -> AppSettings:
     """Load settings from disk, creating defaults on first run."""
     ensure_app_dirs()
@@ -229,6 +315,8 @@ def load_settings() -> AppSettings:
             settings = AppSettings.model_validate(raw)
             if not settings.profiles:
                 settings.profiles = default_profiles()
+            if not settings.agent_roles:
+                settings.agent_roles = default_agent_roles()
             return settings
         except Exception:
             pass
@@ -236,6 +324,7 @@ def load_settings() -> AppSettings:
     settings = AppSettings(
         active_profile_id=_default_profile_id_for_os(),
         profiles=default_profiles(),
+        agent_roles=default_agent_roles(),
         demo_mode=os.environ.get("ANTIGRAVITY_STUDIO_DEMO", "").lower() in ("1", "true", "yes"),
     )
     save_settings(settings)
@@ -259,3 +348,19 @@ def get_active_profile(settings: AppSettings) -> ModelProfile:
     if settings.profiles:
         return settings.profiles[0]
     return default_profiles()[0]
+
+
+def get_agent_role(
+    settings: AppSettings, role_id: Optional[str] = None
+) -> Optional[AgentRoleConfig]:
+    """Return the requested AgentRoleConfig (or None if not found)."""
+    target = (role_id or settings.default_agent_role_id or "coder").strip()
+    roles = settings.agent_roles or default_agent_roles()
+    for role in roles:
+        if role.id == target and role.enabled:
+            return role
+    for role in roles:
+        if role.enabled:
+            return role
+    return None
+
