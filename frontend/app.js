@@ -1744,7 +1744,7 @@ function renderComposerChips() {
   });
 }
 
-function sendPrompt() {
+function sendPrompt(overrides = {}) {
   const input = $("#prompt-input");
   const prompt = input.value.trim();
   if ((!prompt && !state.pendingAttachments.length) || state.isStreaming) return;
@@ -1757,20 +1757,26 @@ function sendPrompt() {
   state.autoScroll = true;
   state.scrollingToBottom = false;
 
-  const pipelineId = state.selectedPipelineId || "";
+  const pipelineId =
+    overrides.pipelineId !== undefined ? overrides.pipelineId : (state.selectedPipelineId || "");
+  const roleId =
+    overrides.roleId !== undefined ? overrides.roleId : (state.selectedRoleId || "coder");
   const crBackend = state.settings?.cloud_reviewer?.primary_backend || "off";
-  const useCloudRev = Boolean(
-    pipelineId &&
-      crBackend !== "off" &&
-      $("#composer-use-cloud-rev")?.checked
-  );
+  const useCloudRev =
+    overrides.useCloudReviewer !== undefined
+      ? Boolean(overrides.useCloudReviewer)
+      : Boolean(
+          pipelineId &&
+            crBackend !== "off" &&
+            $("#composer-use-cloud-rev")?.checked
+        );
 
   state.ws.send(
     JSON.stringify({
       type: "chat",
       prompt: prompt || "Please inspect the attached file(s).",
       attachments: state.pendingAttachments,
-      agent_role_id: state.selectedRoleId || "coder",
+      agent_role_id: roleId,
       orchestration_pipeline: pipelineId,
       use_cloud_reviewer: useCloudRev,
     })
@@ -2392,7 +2398,8 @@ function sendCloudReviewFixesToLocalAgent() {
   input.value = promptText;
   input.focus();
   if (window.innerWidth <= 960) setMobileView("chat");
-  sendPrompt();
+  showToast("Sending fixes directly to ⚡ Coder (Single Agent)");
+  sendPrompt({ roleId: "coder", pipelineId: "", useCloudReviewer: false });
 }
 
 function renderCommonLibraryChips() {
