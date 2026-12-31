@@ -480,7 +480,8 @@ function renderComposerAgentBar() {
   const inTeamMode = Boolean(state.selectedPipelineId);
   pillsEl.classList.toggle("dimmed", inTeamMode);
   if (cloudWrap) {
-    const crEnabled = Boolean(state.settings?.cloud_reviewer?.enabled);
+    const crBackend = state.settings?.cloud_reviewer?.primary_backend || "off";
+    const crEnabled = crBackend !== "off";
     cloudWrap.classList.toggle("hidden", !inTeamMode || !crEnabled);
   }
 }
@@ -1757,9 +1758,10 @@ function sendPrompt() {
   state.scrollingToBottom = false;
 
   const pipelineId = state.selectedPipelineId || "";
+  const crBackend = state.settings?.cloud_reviewer?.primary_backend || "off";
   const useCloudRev = Boolean(
     pipelineId &&
-      state.settings?.cloud_reviewer?.enabled &&
+      crBackend !== "off" &&
       $("#composer-use-cloud-rev")?.checked
   );
 
@@ -2238,6 +2240,7 @@ function renderCloudReviewCard(res) {
   const metaEl = $("#cloud-review-meta");
   const bodyEl = $("#cloud-review-body");
   const sendBtn = $("#btn-cloud-send-fixes");
+  const saveLessonBtn = $("#btn-cloud-save-lesson");
   if (!card || !verdictEl || !metaEl || !bodyEl) return;
 
   _lastCloudReview = res;
@@ -2274,11 +2277,15 @@ function renderCloudReviewCard(res) {
     if (sendBtn) {
       sendBtn.classList.toggle("hidden", verdict === "LGTM");
     }
+    if (saveLessonBtn) {
+      saveLessonBtn.classList.toggle("hidden", verdict === "LGTM");
+    }
   } else {
     bodyEl.replaceChildren(
       renderMarkdown(res?.message || "Cloud review did not return a result.")
     );
     if (sendBtn) sendBtn.classList.add("hidden");
+    if (saveLessonBtn) saveLessonBtn.classList.add("hidden");
   }
 }
 
@@ -2340,20 +2347,52 @@ async function runCloudReview({ filePath = "", silentStart = false } = {}) {
   }
 }
 
+async function saveCloudReviewLessonToMemory() {
+  if (!_lastCloudReview || !state.activeProjectId) return;
+  let lesson = (_lastCloudReview.lessons || "").trim();
+  if (!lesson) {
+    const md = (_lastCloudReview.review_markdown || "").trim();
+    const match = md.match(/\*\*Findings:\*\*\s*\n([\s\S]+?)(?:\n\*\*|\Z)/i);
+    lesson = (match ? match[1] : md).trim().slice(0, 400);
+  }
+  if (!lesson) {
+    showToast("No lesson found in this review.");
+    return;
+  }
+  const cleanNote = lesson.replace(/^\s*[-*]\s*/gm, "").replace(/\n+/g, "; ").trim();
+  try {
+    const cur = await apiFetch(`/api/projects/${state.activeProjectId}/memory`);
+    const existing = (cur.memory || "").trim();
+    const entry = `- [Reviewer Lesson] ${cleanNote}`;
+    if (existing.includes(cleanNote)) {
+      showToast("Lesson is already saved in Project Memory.");
+      return;
+    }
+    const nextMem = existing ? `${existing}\n${entry}` : `### Reviewer Lessons Learned\n${entry}`;
+    await saveProjectMemory(nextMem);
+    showToast("Saved reviewer lesson to Project Memory!");
+  } catch (err) {
+    showToast(`Failed to save lesson: ${err.message}`);
+  }
+}
+
 function sendCloudReviewFixesToLocalAgent() {
   if (!_lastCloudReview || !_lastCloudReview.review_markdown) return;
   const scope = _lastCloudReview.file_path
     ? ` for \`${_lastCloudReview.file_path}\``
     : "";
   const promptText =
-    `Please address the following code review findings${scope}. Apply only the valid fixes and keep changes minimal:\n\n` +
+    `A senior reviewer flagged the following findings${scope}. Do NOT blindly brute-force patches:\n` +
+    `1. Briefly state the **root cause** of each valid finding before editing.\n` +
+    `2. Apply minimal, surgical fixes and verify syntax/imports/tests.\n` +
+    `3. Call \`save_memory_note\` with the reusable Lesson Learned so you do not repeat this mistake.\n\n` +
     `${_lastCloudReview.review_markdown}`;
   const input = $("#prompt-input");
   if (!input) return;
   input.value = promptText;
   input.focus();
   if (window.innerWidth <= 960) setMobileView("chat");
-  sendChatMessage();
+  sendPrompt();
 }
 
 function renderCommonLibraryChips() {
@@ -2671,9 +2710,27 @@ function renderMcpServers() {
   });
 }
 
+function rebuildProfileSelect(selectedId) {
+  const sel = $("#profile-select");
+  if (!sel || !state.settings) return;
+  sel.innerHTML = "";
+  for (const prof of state.settings.profiles) {
+    const opt = document.createElement("option");
+    opt.value = prof.id;
+    opt.textContent = prof.name || prof.model || prof.id;
+    sel.appendChild(opt);
+  }
+  if (selectedId && state.settings.profiles.some((p) => p.id === selectedId)) {
+    sel.value = selectedId;
+  } else if (state.settings.profiles.length) {
+    sel.value = state.settings.profiles[0].id;
+  }
+}
+
 function populateProfileFields(profileId) {
   const prof = state.settings.profiles.find((p) => p.id === profileId);
   if (!prof) return;
+  if ($("#profile-display-name")) $("#profile-display-name").value = prof.name || "";
   $("#profile-provider").value = prof.provider;
   $("#profile-base-url").value = prof.base_url || "";
   $("#profile-model-name").value = prof.model || "";
@@ -2694,6 +2751,12 @@ function syncCurrentProfileEdits() {
   const id = $("#profile-select").value;
   const prof = state.settings.profiles.find((p) => p.id === id);
   if (!prof) return;
+  const newName = ($("#profile-display-name")?.value || "").trim();
+  if (newName && newName !== prof.name) {
+    prof.name = newName;
+    const opt = $("#profile-select")?.querySelector(`option[value="${CSS.escape(id)}"]`);
+    if (opt) opt.textContent = newName;
+  }
   prof.provider = $("#profile-provider").value;
   prof.base_url = $("#profile-base-url").value.trim();
   prof.model = $("#profile-model-name").value.trim();
@@ -3408,6 +3471,10 @@ function bindEvents() {
     runCloudReview({ filePath: state.reviewOpenPath });
   });
 
+  $("#btn-cloud-save-lesson")?.addEventListener("click", () => {
+    saveCloudReviewLessonToMemory();
+  });
+
   $("#btn-cloud-send-fixes")?.addEventListener("click", () => {
     sendCloudReviewFixesToLocalAgent();
   });
@@ -3640,9 +3707,52 @@ function bindEvents() {
     toggleProviderFields(e.target.value);
     syncCurrentProfileEdits();
   });
-  ["#profile-base-url", "#profile-model-name", "#profile-litert-path", "#profile-litert-backend"].forEach(
-    (sel) => $(sel).addEventListener("input", syncCurrentProfileEdits)
-  );
+  [
+    "#profile-display-name",
+    "#profile-base-url",
+    "#profile-model-name",
+    "#profile-litert-path",
+    "#profile-litert-backend",
+  ].forEach((sel) => $(sel)?.addEventListener("input", syncCurrentProfileEdits));
+
+  $("#btn-add-profile")?.addEventListener("click", () => {
+    if (!state.settings) return;
+    syncCurrentProfileEdits();
+    const cur = state.settings.profiles.find((p) => p.id === $("#profile-select").value);
+    const newId = `custom-${Date.now().toString(36)}`;
+    const newProf = {
+      id: newId,
+      name: "2nd Local Model (Reviewer)",
+      provider: "openai",
+      base_url: cur?.base_url || "http://localhost:11434/v1",
+      model: "qwen2.5-coder:7b",
+      model_path: "",
+      litert_backend: "gpu",
+      notes: "Dedicated local reviewer profile.",
+    };
+    state.settings.profiles.push(newProf);
+    rebuildProfileSelect(newId);
+    populateProfileFields(newId);
+    renderAgentRolesEditor();
+    $("#profile-display-name")?.focus();
+    showToast("Created new profile — pick its model, then pin it to Reviewer below & Save!");
+  });
+
+  $("#btn-delete-profile")?.addEventListener("click", () => {
+    if (!state.settings || state.settings.profiles.length <= 1) {
+      showToast("You need at least one model profile.");
+      return;
+    }
+    const id = $("#profile-select").value;
+    const prof = state.settings.profiles.find((p) => p.id === id);
+    if (!prof || !confirm(`Delete model profile "${prof.name}"?`)) return;
+    state.settings.profiles = state.settings.profiles.filter((p) => p.id !== id);
+    const fallbackId = state.settings.profiles[0].id;
+    rebuildProfileSelect(fallbackId);
+    populateProfileFields(fallbackId);
+    renderAgentRolesEditor();
+    showToast(`Deleted "${prof.name}" — click Save Settings to apply`);
+  });
 
   $("#btn-discover-models").addEventListener("click", async () => {
     syncCurrentProfileEdits();

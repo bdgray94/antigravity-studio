@@ -49,7 +49,22 @@ REVIEW_SYSTEM_PROMPT = (
     "**Findings:**\n"
     "- Bullet list with exact file/symbol references (or `- No blocking issues found.` if LGTM)\n\n"
     "**Suggested Fixes for Local Agent:**\n"
-    "- Short, concrete instructions the local model can apply immediately (omit if LGTM)."
+    "- Short, concrete root-cause fixes the local model should apply (omit if LGTM)\n\n"
+    "**Lesson Learned (for Local Agent Memory):**\n"
+    "- 1 concise reusable rule so the local LLM avoids repeating this class of mistake (omit if LGTM)."
+)
+
+# Noisy/generated files excluded from automatic diff packets to conserve cloud tokens
+_SKIP_REVIEW_PATHSPECS: tuple[str, ...] = (
+    ":!package-lock.json",
+    ":!yarn.lock",
+    ":!pnpm-lock.yaml",
+    ":!poetry.lock",
+    ":!uv.lock",
+    ":!Cargo.lock",
+    ":!*.min.js",
+    ":!*.min.css",
+    ":!*.map",
 )
 
 
@@ -87,6 +102,20 @@ def _extract_verdict(markdown: str) -> str:
     return "REVIEWED"
 
 
+def _extract_lessons(markdown: str) -> str:
+    """Extract the 'Lesson Learned' section bullets from a review markdown response."""
+    if not markdown:
+        return ""
+    m = re.search(
+        r"\*\*Lesson Learned[^\n]*\*\*:?\s*\n([\s\S]+?)(?:\n\*\*|\Z)",
+        markdown,
+        re.IGNORECASE,
+    )
+    if not m:
+        return ""
+    return m.group(1).strip()[:600]
+
+
 def _run_git_capture(workspace_path: str, args: list[str], timeout: int = 10) -> tuple[int, str]:
     try:
         proc = subprocess.run(
@@ -120,13 +149,20 @@ def build_review_packet(
             diff_parts.append(diff_text)
     else:
         rc_head, _ = _run_git_capture(str(root), ["rev-parse", "--verify", "HEAD"])
+        pathspecs = ["--", ".", *_SKIP_REVIEW_PATHSPECS]
         if rc_head == 0:
-            _, combined = _run_git_capture(str(root), ["diff", "HEAD", "--no-color", "-U3"])
+            _, combined = _run_git_capture(
+                str(root), ["diff", "HEAD", "--no-color", "-w", "-U3", *pathspecs]
+            )
             if combined.strip():
                 diff_parts.append(combined.strip())
         else:
-            _, unstaged = _run_git_capture(str(root), ["diff", "--no-color", "-U3"])
-            _, staged = _run_git_capture(str(root), ["diff", "--cached", "--no-color", "-U3"])
+            _, unstaged = _run_git_capture(
+                str(root), ["diff", "--no-color", "-w", "-U3", *pathspecs]
+            )
+            _, staged = _run_git_capture(
+                str(root), ["diff", "--cached", "--no-color", "-w", "-U3", *pathspecs]
+            )
             if staged.strip():
                 diff_parts.append(staged.strip())
             if unstaged.strip():
@@ -138,6 +174,8 @@ def build_review_packet(
         )
         untracked_files = [ln.strip() for ln in untracked_out.splitlines() if ln.strip()]
         for rel in untracked_files[:4]:
+            if rel.endswith((".lock", ".min.js", ".min.css", ".map")) or rel.endswith("package-lock.json"):
+                continue
             try:
                 p = root / rel
                 if not p.is_file() or p.stat().st_size > 24000:
@@ -455,6 +493,7 @@ async def run_cloud_review(
                 "fallback_used": idx > 0,
                 "primary_error": primary_error if idx > 0 else "",
                 "verdict": _extract_verdict(review_md),
+                "lessons": _extract_lessons(review_md),
                 "review_markdown": review_md,
                 "diff_chars": packet["diff_chars"],
                 "truncated": packet["truncated"],

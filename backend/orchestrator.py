@@ -7,8 +7,8 @@ import uuid
 from typing import Any, Awaitable, Callable, Optional
 
 from .agent_service import AgentSessionManager
-from .cloud_reviewer import run_cloud_review
-from .config import AgentRoleConfig, AppSettings, get_agent_role
+from .cloud_reviewer import _today_str as _reviewer_today_str, run_cloud_review
+from .config import AgentRoleConfig, AppSettings, get_agent_role, save_settings
 
 EventCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -170,7 +170,7 @@ async def run_orchestrated_workflow(
         if (
             role.id == "reviewer"
             and use_cloud_reviewer
-            and settings.cloud_reviewer.enabled
+            and settings.cloud_reviewer.primary_backend != "off"
             and not settings.demo_mode
         ):
             coder_summary = next(
@@ -185,9 +185,18 @@ async def run_orchestrated_workflow(
                     assistant_summary=coder_summary,
                 )
                 if cloud_res.get("ok") and cloud_res.get("review_markdown"):
+                    today = _reviewer_today_str()
+                    cr = settings.cloud_reviewer
+                    if cr.daily_review_date != today:
+                        cr.daily_review_date = today
+                        cr.daily_review_count = 1
+                    else:
+                        cr.daily_review_count = max(0, int(cr.daily_review_count or 0)) + 1
+                    save_settings(settings)
+
                     used_cloud = True
                     step_record["status"] = "done"
-                    step_record["source"] = f"cloud:{cloud_res.get('provider', 'cloud')}"
+                    step_record["source"] = f"cloud:{cloud_res.get('backend_used', 'cloud')}"
                     step_record["content"] = cloud_res["review_markdown"]
                     completed_steps.append(step_record)
                     await emit({"type": "orchestration_step", "step": dict(step_record)})

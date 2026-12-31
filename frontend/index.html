@@ -262,7 +262,8 @@
                 <span id="cloud-review-meta" class="muted small-text"></span>
               </div>
               <div class="cloud-review-actions">
-                <button id="btn-cloud-send-fixes" type="button" class="btn btn-primary btn-xs hidden" title="Send the cloud reviewer's feedback directly to your local LLM to fix">Send Fixes to Local Agent</button>
+                <button id="btn-cloud-save-lesson" type="button" class="btn btn-secondary btn-xs hidden" title="Save the reviewer's Lesson Learned to Project Memory so your local LLM avoids repeating it">💾 Save Lesson</button>
+                <button id="btn-cloud-send-fixes" type="button" class="btn btn-primary btn-xs hidden" title="Send the cloud reviewer's feedback directly to your local LLM to fix and learn from">Send Fixes &amp; Learn</button>
                 <button id="btn-cloud-review-dismiss" type="button" class="btn btn-ghost btn-xs" title="Dismiss review">✕</button>
               </div>
             </div>
@@ -409,11 +410,19 @@
       <div class="modal-body stack-lg">
         <!-- Profile Selector -->
         <section class="stack-sm">
-          <div class="section-header">
+          <div class="section-header" style="padding: 0">
             <span class="section-label">Active Local Model Profile</span>
+            <div style="display:flex; gap:6px">
+              <button id="btn-add-profile" type="button" class="btn btn-secondary btn-xs" title="Add a 2nd local model profile (e.g. a dedicated Reviewer model)">+ New Profile</button>
+              <button id="btn-delete-profile" type="button" class="btn btn-ghost btn-xs" title="Delete selected profile">Delete</button>
+            </div>
           </div>
           <select id="profile-select" class="input"></select>
           <div id="profile-editor" class="profile-grid">
+            <div class="field">
+              <label for="profile-display-name">Profile Name</label>
+              <input id="profile-display-name" class="input" type="text" placeholder="e.g. Reviewer · Qwen 2.5 Coder 7B" />
+            </div>
             <div class="field">
               <label for="profile-provider">Runtime Provider</label>
               <select id="profile-provider" class="input">

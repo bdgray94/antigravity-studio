@@ -302,7 +302,8 @@ def default_agent_roles() -> list[AgentRoleConfig]:
                 "You are the Senior Code Reviewer specialist. Inspect the current Git diff and modified files "
                 "for real bugs, broken imports, deleted logic, regressions, security issues, or missing edge cases. "
                 "Start with a clear verdict (`LGTM`, `MINOR ISSUES`, or `NEEDS FIXES`), followed by concrete "
-                "file/symbol findings. Do NOT modify files directly unless asked."
+                "file/symbol findings, suggested root-cause fixes, and a 1-line `**Lesson Learned:**` rule so "
+                "the Coder avoids repeating the mistake. Do NOT modify files directly unless asked."
             ),
             temperature=0.15,
             read_only=True,
