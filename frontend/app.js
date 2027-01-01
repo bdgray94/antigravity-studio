@@ -2506,7 +2506,7 @@ async function saveCloudReviewLessonToMemory() {
   let lesson = (_lastCloudReview.lessons || "").trim();
   if (!lesson) {
     const md = (_lastCloudReview.review_markdown || "").trim();
-    const match = md.match(/\*\*Findings:\*\*\s*\n([\s\S]+?)(?:\n\*\*|\Z)/i);
+    const match = md.match(/\*\*Findings:\*\*\s*\n([\s\S]+?)(?:\n\*\*|$)/i);
     lesson = (match ? match[1] : md).trim().slice(0, 400);
   }
   if (!lesson) {
@@ -2536,10 +2536,10 @@ function sendCloudReviewFixesToLocalAgent() {
     ? ` for \`${_lastCloudReview.file_path}\``
     : "";
   const promptText =
-    `A senior reviewer flagged the following findings${scope}. Do NOT blindly brute-force patches:\n` +
+    `A senior reviewer flagged the following findings${scope}. Handle these in this turn only (do NOT call \`save_memory_note\` — reusable lessons are saved separately):\n` +
     `1. Briefly state the **root cause** of each valid finding before editing.\n` +
     `2. Apply minimal, surgical fixes and verify syntax/imports/tests.\n` +
-    `3. Call \`save_memory_note\` with the reusable Lesson Learned so you do not repeat this mistake.\n\n` +
+    `3. Summarize the exact files changed, then consider this review complete.\n\n` +
     `${_lastCloudReview.review_markdown}`;
   const input = $("#prompt-input");
   if (!input) return;
