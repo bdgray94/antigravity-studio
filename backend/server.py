@@ -103,8 +103,55 @@ agent_manager = AgentSessionManager()
 session_sockets: dict[str, set[WebSocket]] = {}
 active_turns: dict[str, dict[str, Any]] = {}
 active_turn_tasks: dict[str, asyncio.Task[Any]] = {}
+session_queues: dict[str, list[dict[str, Any]]] = {}
+session_steering_flags: set[str] = set()
 session_last_errors: dict[str, dict[str, Any]] = {}
 session_touched_files: dict[str, dict[str, dict[str, Any]]] = {}
+
+
+def _build_steered_prompt(
+    original_prompt: str,
+    steer_guidance: str,
+    prior_snapshot: Optional[dict[str, Any]] = None,
+) -> str:
+    """Compose a compact continuation prompt that injects mid-turn user steering without restarting from scratch."""
+    parts = [
+        "## Live Steering Interjection from User",
+        "You were mid-turn on the task below when the user stepped in with quick guidance. "
+        "Pivot immediately to incorporate their hint without redoing completed work.",
+    ]
+    orig = (original_prompt or "").strip()
+    if orig:
+        parts.append(f"### Original Task\n{orig[:1500]}")
+
+    if prior_snapshot:
+        tool_summaries: list[str] = []
+        for tc in (prior_snapshot.get("tool_calls") or [])[-10:]:
+            if not isinstance(tc, dict):
+                continue
+            tname = tc.get("name") or "tool"
+            args = tc.get("args") or {}
+            target = (
+                args.get("path")
+                or args.get("file_path")
+                or args.get("TargetFile")
+                or args.get("command")
+                or ""
+            )
+            tool_summaries.append(
+                f"{tname}({str(target)[:70]})" if target else str(tname)
+            )
+        partial_text = (prior_snapshot.get("content") or "").strip()
+        progress_lines: list[str] = []
+        if tool_summaries:
+            progress_lines.append("Tools already run: " + ", ".join(tool_summaries))
+        if partial_text:
+            progress_lines.append(f"Partial draft so far:\n{partial_text[:900]}")
+        if progress_lines:
+            parts.append("### Progress Before Steering\n" + "\n".join(progress_lines))
+
+    parts.append(f"### User's Steering Guidance (follow this now)\n{steer_guidance.strip()}")
+    return "\n\n".join(parts)
 
 _FILE_MUTATING_TOOLS = {
     "create_file",
@@ -654,6 +701,8 @@ async def api_delete_session(
 ) -> dict[str, str]:
     await agent_manager.close_session(session_id)
     active_turns.pop(session_id, None)
+    session_queues.pop(session_id, None)
+    session_steering_flags.discard(session_id)
     session_last_errors.pop(session_id, None)
     await storage.delete_session(session_id)
     return {"status": "deleted"}
@@ -674,6 +723,7 @@ async def api_list_messages(
         "messages": messages,
         "pending_approvals": pending,
         "active_turn": active_turns.get(session_id),
+        "queued_messages": list(session_queues.get(session_id, [])),
         "last_error": session_last_errors.get(session_id),
     }
 
@@ -1406,40 +1456,30 @@ async def ws_session(
                 agent_manager.resolve_approval(approval_id, approved)
                 continue
 
-            if msg_type == "cancel":
-                cancelled = await agent_manager.cancel_turn(session_id)
-                bg_task = active_turn_tasks.get(session_id)
-                if bg_task and not bg_task.done():
-                    bg_task.cancel()
-                    cancelled = True
-                await broadcast_session_event(
-                    session_id, {"type": "turn_cancelled", "cancelled": cancelled}
-                )
-                continue
+            def _is_turn_running() -> bool:
+                t = active_turn_tasks.get(session_id)
+                return bool(t is not None and not t.done())
 
-            if msg_type == "reset_runtime":
-                bg_task = active_turn_tasks.pop(session_id, None)
-                if bg_task and not bg_task.done():
-                    bg_task.cancel()
-                await agent_manager.cancel_turn(session_id)
-                await agent_manager.close_session(session_id)
-                active_turns.pop(session_id, None)
-                session_last_errors.pop(session_id, None)
+            async def _broadcast_queue() -> None:
                 await broadcast_session_event(
-                    session_id, {"type": "runtime_reset"}
+                    session_id,
+                    {
+                        "type": "queue_updated",
+                        "queue": list(session_queues.get(session_id, [])),
+                    },
                 )
-                continue
 
-            if msg_type == "chat":
-                prompt = str(data.get("prompt", "")).strip()
-                attachments = data.get("attachments") or []
-                req_role_id = str(data.get("agent_role_id") or "").strip()
-                req_pipeline_id = str(data.get("orchestration_pipeline") or "").strip()
-                req_use_cloud_rev = bool(data.get("use_cloud_reviewer", False))
-                if not prompt and not attachments:
-                    continue
-                if not prompt:
-                    prompt = "Please inspect the attached file(s)."
+            async def _launch_turn(
+                user_display_prompt: str,
+                attachments: list[dict[str, Any]],
+                req_role_id: str,
+                req_pipeline_id: str,
+                req_use_cloud_rev: bool,
+                model_prompt_override: Optional[str] = None,
+                is_steer: bool = False,
+            ) -> None:
+                prompt_text = user_display_prompt.strip() or "Please inspect the attached file(s)."
+                effective_prompt = (model_prompt_override or prompt_text).strip()
 
                 # Auto-title new sessions from the first user prompt
                 existing_msgs = await storage.list_messages(session_id)
@@ -1448,7 +1488,7 @@ async def ws_session(
                     "Main Session",
                     "Welcome Session",
                 ):
-                    new_title = prompt[:44] + ("…" if len(prompt) > 44 else "")
+                    new_title = prompt_text[:44] + ("…" if len(prompt_text) > 44 else "")
                     await storage.update_session(session_id, title=new_title)
                     session["title"] = new_title
                     await broadcast_session_event(
@@ -1458,8 +1498,9 @@ async def ws_session(
                 user_msg = await storage.add_message(
                     session_id=session_id,
                     role="user",
-                    content=prompt,
+                    content=prompt_text,
                     attachments=attachments,
+                    usage={"steered": True} if is_steer else {},
                 )
                 await broadcast_session_event(
                     session_id, {"type": "user_message", "message": user_msg}
@@ -1483,6 +1524,8 @@ async def ws_session(
                 )
                 turn_snapshot: dict[str, Any] = {
                     "running": True,
+                    "steered": False,
+                    "prompt": prompt_text,
                     "content": "",
                     "thoughts": "",
                     "tool_calls": [],
@@ -1499,6 +1542,8 @@ async def ws_session(
                     ev: dict[str, Any],
                     snap: dict[str, Any] = turn_snapshot,
                 ) -> None:
+                    if snap.get("steered"):
+                        return
                     etype = ev.get("type")
                     if etype == "text_delta":
                         snap["content"] += ev.get("delta") or ""
@@ -1527,9 +1572,10 @@ async def ws_session(
                     await broadcast_session_event(session_id, ev)
 
                 # Run agent turn in background task so WS stays responsive to
-                # approval_decision and cancel frames!
+                # approval_decision, queue, steer, and cancel frames!
                 async def _run_turn_bg(
-                    p: str = prompt,
+                    p: str = effective_prompt,
+                    disp_p: str = prompt_text,
                     atts: list[dict[str, Any]] = attachments,
                     snap: dict[str, Any] = turn_snapshot,
                     role_id_arg: str = req_role_id,
@@ -1545,6 +1591,7 @@ async def ws_session(
                         cross_ctx = build_cross_project_context(
                             project["id"], all_projs
                         )
+                    completed_cleanly = False
                     try:
                         if pipeline_id_arg:
                             result = await run_orchestrated_workflow(
@@ -1583,6 +1630,8 @@ async def ws_session(
                                 if snap.get("orchestration_steps"):
                                     res_usage["orchestration_steps"] = list(snap["orchestration_steps"])
                                 result["usage"] = res_usage
+                        if snap.get("steered") or session_id in session_steering_flags:
+                            return
                         assistant_msg = await storage.add_message(
                             session_id=session_id,
                             role="assistant",
@@ -1608,28 +1657,34 @@ async def ws_session(
                                 "session": updated_session,
                             },
                         )
+                        completed_cleanly = True
                     except asyncio.CancelledError:
                         if active_turns.get(session_id) is snap:
                             active_turns.pop(session_id, None)
-                        await broadcast_session_event(
-                            session_id,
-                            {"type": "turn_cancelled", "cancelled": True},
-                        )
+                        if not snap.get("steered") and session_id not in session_steering_flags:
+                            await broadcast_session_event(
+                                session_id,
+                                {"type": "turn_cancelled", "cancelled": True},
+                            )
                     except TurnStalledError as exc:
                         if active_turns.get(session_id) is snap:
                             active_turns.pop(session_id, None)
+                        if snap.get("steered") or session_id in session_steering_flags:
+                            return
                         stall_ev = {
                             "type": "turn_stalled",
                             "id": f"stall-{uuid.uuid4().hex[:8]}",
                             "reason": exc.reason,
                             "error": str(exc),
-                            "last_prompt": p,
+                            "last_prompt": disp_p,
                         }
                         session_last_errors[session_id] = stall_ev
                         await broadcast_session_event(session_id, stall_ev)
                     except Exception as exc:
                         if active_turns.get(session_id) is snap:
                             active_turns.pop(session_id, None)
+                        if snap.get("steered") or session_id in session_steering_flags:
+                            return
                         raw_err = str(exc)
                         lower = raw_err.lower()
                         hint = ""
@@ -1684,7 +1739,7 @@ async def ws_session(
                             "type": "turn_error",
                             "id": f"err-{uuid.uuid4().hex[:8]}",
                             "error": err_msg,
-                            "last_prompt": p,
+                            "last_prompt": disp_p,
                             "suggest_handoff": suggest_handoff,
                         }
                         session_last_errors[session_id] = err_ev
@@ -1692,9 +1747,179 @@ async def ws_session(
                     finally:
                         if active_turns.get(session_id) is snap:
                             active_turns.pop(session_id, None)
-                        active_turn_tasks.pop(session_id, None)
+                        if active_turn_tasks.get(session_id) is asyncio.current_task():
+                            active_turn_tasks.pop(session_id, None)
+
+                    # Auto-drain next queued message when this turn finished cleanly
+                    if completed_cleanly:
+                        q = session_queues.get(session_id)
+                        if q:
+                            next_item = q.pop(0)
+                            await _broadcast_queue()
+                            await _launch_turn(
+                                user_display_prompt=next_item["prompt"],
+                                attachments=next_item.get("attachments") or [],
+                                req_role_id=next_item.get("agent_role_id") or "",
+                                req_pipeline_id=next_item.get("orchestration_pipeline") or "",
+                                req_use_cloud_rev=bool(next_item.get("use_cloud_reviewer", False)),
+                            )
 
                 active_turn_tasks[session_id] = asyncio.create_task(_run_turn_bg())
+
+            async def _steer_active_turn(
+                steer_prompt: str,
+                attachments: list[dict[str, Any]],
+                req_role_id: str,
+                req_pipeline_id: str,
+                req_use_cloud_rev: bool,
+            ) -> None:
+                live_snap = active_turns.get(session_id)
+                if live_snap is not None:
+                    live_snap["steered"] = True
+                prior_snap = dict(live_snap or {})
+                orig_prompt = str(prior_snap.get("prompt") or "")
+
+                session_steering_flags.add(session_id)
+                try:
+                    await agent_manager.cancel_turn(session_id)
+                    bg_task = active_turn_tasks.get(session_id)
+                    if bg_task and not bg_task.done():
+                        bg_task.cancel()
+                        try:
+                            await asyncio.wait_for(asyncio.shield(bg_task), timeout=4.0)
+                        except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                            pass
+                    active_turns.pop(session_id, None)
+                    active_turn_tasks.pop(session_id, None)
+                finally:
+                    session_steering_flags.discard(session_id)
+
+                await broadcast_session_event(
+                    session_id,
+                    {"type": "turn_steered", "steer_prompt": steer_prompt},
+                )
+                steered_model_prompt = _build_steered_prompt(
+                    original_prompt=orig_prompt,
+                    steer_guidance=steer_prompt,
+                    prior_snapshot=prior_snap,
+                )
+                await _launch_turn(
+                    user_display_prompt=steer_prompt,
+                    attachments=attachments,
+                    req_role_id=req_role_id,
+                    req_pipeline_id=req_pipeline_id,
+                    req_use_cloud_rev=req_use_cloud_rev,
+                    model_prompt_override=steered_model_prompt,
+                    is_steer=True,
+                )
+
+            if msg_type == "cancel":
+                cancelled = await agent_manager.cancel_turn(session_id)
+                bg_task = active_turn_tasks.get(session_id)
+                if bg_task and not bg_task.done():
+                    bg_task.cancel()
+                    cancelled = True
+                await broadcast_session_event(
+                    session_id, {"type": "turn_cancelled", "cancelled": cancelled}
+                )
+                continue
+
+            if msg_type == "reset_runtime":
+                bg_task = active_turn_tasks.pop(session_id, None)
+                if bg_task and not bg_task.done():
+                    bg_task.cancel()
+                await agent_manager.cancel_turn(session_id)
+                await agent_manager.close_session(session_id)
+                active_turns.pop(session_id, None)
+                session_queues.pop(session_id, None)
+                session_steering_flags.discard(session_id)
+                session_last_errors.pop(session_id, None)
+                await _broadcast_queue()
+                await broadcast_session_event(
+                    session_id, {"type": "runtime_reset"}
+                )
+                continue
+
+            if msg_type == "queue_remove":
+                item_id = str(data.get("item_id") or "")
+                q = session_queues.get(session_id, [])
+                session_queues[session_id] = [it for it in q if it.get("id") != item_id]
+                await _broadcast_queue()
+                continue
+
+            if msg_type == "queue_clear":
+                session_queues[session_id] = []
+                await _broadcast_queue()
+                continue
+
+            if msg_type == "queue_steer_now":
+                item_id = str(data.get("item_id") or "")
+                q = session_queues.get(session_id, [])
+                target_item = next((it for it in q if it.get("id") == item_id), None)
+                if target_item is not None:
+                    session_queues[session_id] = [it for it in q if it.get("id") != item_id]
+                    await _broadcast_queue()
+                    if _is_turn_running():
+                        await _steer_active_turn(
+                            steer_prompt=target_item["prompt"],
+                            attachments=target_item.get("attachments") or [],
+                            req_role_id=target_item.get("agent_role_id") or "",
+                            req_pipeline_id=target_item.get("orchestration_pipeline") or "",
+                            req_use_cloud_rev=bool(target_item.get("use_cloud_reviewer", False)),
+                        )
+                    else:
+                        await _launch_turn(
+                            user_display_prompt=target_item["prompt"],
+                            attachments=target_item.get("attachments") or [],
+                            req_role_id=target_item.get("agent_role_id") or "",
+                            req_pipeline_id=target_item.get("orchestration_pipeline") or "",
+                            req_use_cloud_rev=bool(target_item.get("use_cloud_reviewer", False)),
+                        )
+                continue
+
+            if msg_type == "chat":
+                prompt = str(data.get("prompt", "")).strip()
+                attachments = data.get("attachments") or []
+                req_role_id = str(data.get("agent_role_id") or "").strip()
+                req_pipeline_id = str(data.get("orchestration_pipeline") or "").strip()
+                req_use_cloud_rev = bool(data.get("use_cloud_reviewer", False))
+                delivery_mode = str(data.get("delivery_mode") or "queue").strip().lower()
+                if not prompt and not attachments:
+                    continue
+                if not prompt:
+                    prompt = "Please inspect the attached file(s)."
+
+                if _is_turn_running():
+                    if delivery_mode == "steer":
+                        await _steer_active_turn(
+                            steer_prompt=prompt,
+                            attachments=attachments,
+                            req_role_id=req_role_id,
+                            req_pipeline_id=req_pipeline_id,
+                            req_use_cloud_rev=req_use_cloud_rev,
+                        )
+                    else:
+                        q = session_queues.setdefault(session_id, [])
+                        q.append(
+                            {
+                                "id": f"q-{uuid.uuid4().hex[:8]}",
+                                "prompt": prompt,
+                                "attachments": attachments,
+                                "agent_role_id": req_role_id,
+                                "orchestration_pipeline": req_pipeline_id,
+                                "use_cloud_reviewer": req_use_cloud_rev,
+                                "created_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        )
+                        await _broadcast_queue()
+                else:
+                    await _launch_turn(
+                        user_display_prompt=prompt,
+                        attachments=attachments,
+                        req_role_id=req_role_id,
+                        req_pipeline_id=req_pipeline_id,
+                        req_use_cloud_rev=req_use_cloud_rev,
+                    )
 
     except WebSocketDisconnect:
         pass

@@ -170,8 +170,13 @@
               <input id="composer-use-cloud-rev" type="checkbox" checked />
               <span>Cloud Rev</span>
             </label>
+            <div class="delivery-mode-toggle" role="group" aria-label="Message delivery while agent is busy">
+              <button type="button" class="delivery-mode-btn active" data-delivery-mode="queue" title="Queue messages to run automatically after the current turn finishes">Queue</button>
+              <button type="button" class="delivery-mode-btn" data-delivery-mode="steer" title="Steer mid-turn: immediately pivot the running agent with a hint without losing context">⚡ Steer</button>
+            </div>
           </div>
         </div>
+        <div id="composer-queue-tray" class="composer-queue-tray hidden"></div>
         <div id="composer-chips" class="composer-chips hidden"></div>
         <form id="composer-form" class="composer-box">
           <label class="icon-btn attach-btn" title="Attach image or file">

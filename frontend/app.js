@@ -55,6 +55,8 @@ const state = {
   selectedRoleId: localStorage.getItem("ag_selected_role") || "coder",
   selectedPipelineId: localStorage.getItem("ag_selected_pipeline") || "",
   agentRolesDraft: [],
+  deliveryMode: localStorage.getItem("ag_delivery_mode") || "queue",
+  queuedMessages: [],
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -768,6 +770,7 @@ function applySessionSnapshot(data, { isResync = false } = {}) {
   updateTokenCounter(data.session);
   state.messages = data.messages || [];
   state.pendingApprovals = data.pending_approvals || [];
+  state.queuedMessages = Array.isArray(data.queued_messages) ? data.queued_messages : [];
 
   const activeTurn = data.active_turn;
   const lastErr = data.last_error;
@@ -840,6 +843,7 @@ function applySessionSnapshot(data, { isResync = false } = {}) {
   updateStreamingButtons();
   renderMessages({ forceScrollBottom: !isResync });
   renderApprovals();
+  renderQueueTray();
 
   if (isResync && state.messages.length > prevCount) {
     refreshFileTree();
@@ -854,10 +858,12 @@ async function selectSession(sessionId) {
   state.streamDraft = null;
   state.streamDom = null;
   state.isStreaming = false;
+  state.queuedMessages = [];
   state.autoScroll = true;
   state.scrollingToBottom = false;
   state.openThoughtKeys.clear();
   updateStreamingButtons();
+  renderQueueTray();
   renderSessions();
 
   const data = await apiFetch(`/api/sessions/${sessionId}/messages`);
@@ -1216,6 +1222,20 @@ function handleWsEvent(ev) {
       }
       break;
     }
+    case "queue_updated": {
+      state.queuedMessages = Array.isArray(ev.queue) ? ev.queue : [];
+      renderQueueTray();
+      break;
+    }
+    case "turn_steered": {
+      cancelStreamRender();
+      state.streamDraft = null;
+      state.streamDom = null;
+      renderMessages();
+      showActivityBar("Steering agent with your hint…", "active");
+      showToast("Steering agent mid-turn…");
+      break;
+    }
     case "turn_cancelled": {
       cancelStreamRender();
       state.isStreaming = false;
@@ -1235,6 +1255,8 @@ function handleWsEvent(ev) {
       state.isStreaming = false;
       state.streamDraft = null;
       state.streamDom = null;
+      state.queuedMessages = [];
+      renderQueueTray();
       hideActivityBar();
       updateStreamingButtons();
       showToast("Agent runtime reset — ready for your next prompt");
@@ -1313,9 +1335,112 @@ function handleWsEvent(ev) {
   }
 }
 
+function setDeliveryMode(mode) {
+  const normalized = mode === "steer" ? "steer" : "queue";
+  state.deliveryMode = normalized;
+  localStorage.setItem("ag_delivery_mode", normalized);
+  $$("[data-delivery-mode]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.deliveryMode === normalized);
+  });
+  updateStreamingButtons();
+}
+
 function updateStreamingButtons() {
-  $("#btn-stop").classList.toggle("hidden", !state.isStreaming);
-  $("#btn-send").disabled = state.isStreaming;
+  const stopBtn = $("#btn-stop");
+  const sendBtn = $("#btn-send");
+  const form = $("#composer-form");
+  const input = $("#prompt-input");
+
+  if (stopBtn) stopBtn.classList.toggle("hidden", !state.isStreaming);
+  if (sendBtn) sendBtn.disabled = false;
+
+  if (state.isStreaming) {
+    const isSteer = state.deliveryMode === "steer";
+    if (form) {
+      form.classList.toggle("busy-steer", isSteer);
+      form.classList.toggle("busy-queue", !isSteer);
+    }
+    if (sendBtn) {
+      sendBtn.classList.toggle("is-steer", isSteer);
+      sendBtn.classList.toggle("is-queue", !isSteer);
+      sendBtn.title = isSteer
+        ? "Steer agent mid-turn (immediately pivots current turn)"
+        : "Queue message (runs automatically when current turn finishes)";
+    }
+    if (input) {
+      input.placeholder = isSteer
+        ? "Steer agent mid-turn (pass a quick hint or redirect)…"
+        : "Queue next message (runs automatically when done)…";
+    }
+  } else {
+    if (form) form.classList.remove("busy-steer", "busy-queue");
+    if (sendBtn) sendBtn.classList.remove("is-steer", "is-queue");
+    if (input) input.placeholder = "Ask Gemma 4 about this project…";
+    updateSendShortcutHint();
+  }
+}
+
+function renderQueueTray() {
+  const tray = $("#composer-queue-tray");
+  if (!tray) return;
+  const items = state.queuedMessages || [];
+  if (!items.length) {
+    tray.classList.add("hidden");
+    tray.innerHTML = "";
+    return;
+  }
+  tray.classList.remove("hidden");
+  tray.innerHTML = "";
+
+  const header = document.createElement("div");
+  header.className = "queue-tray-header";
+  header.innerHTML = `
+    <span>Queued (${items.length}) · runs automatically next</span>
+    <button type="button" class="btn btn-ghost btn-xs" data-queue-clear="true">Clear</button>
+  `;
+  header.querySelector("[data-queue-clear]").addEventListener("click", () => {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      state.ws.send(JSON.stringify({ type: "queue_clear" }));
+    }
+  });
+  tray.appendChild(header);
+
+  const roles = state.settings?.agent_roles || [];
+  items.forEach((item, idx) => {
+    const row = document.createElement("div");
+    row.className = "queue-item";
+
+    let tagLabel = "";
+    if (item.orchestration_pipeline) {
+      tagLabel = "🤖 Team";
+    } else if (item.agent_role_id) {
+      const role = roles.find((r) => r.id === item.agent_role_id);
+      if (role) tagLabel = `${role.icon || "⚡"} ${role.name}`;
+    }
+
+    row.innerHTML = `
+      <div class="queue-item-left">
+        <span class="queue-item-num">${idx + 1}</span>
+        <span class="queue-item-text" title="${escapeHtml(item.prompt || "")}">${escapeHtml(item.prompt || "")}</span>
+        ${tagLabel ? `<span class="queue-item-tag">${escapeHtml(tagLabel)}</span>` : ""}
+      </div>
+      <div class="queue-item-actions">
+        <button type="button" class="btn btn-ghost btn-xs" data-act="steer" title="Promote this message to steer the running agent right now">⚡ Steer</button>
+        <button type="button" class="icon-btn" data-act="remove" title="Remove from queue" aria-label="Remove">✕</button>
+      </div>
+    `;
+    row.querySelector('[data-act="steer"]').addEventListener("click", () => {
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify({ type: "queue_steer_now", item_id: item.id }));
+      }
+    });
+    row.querySelector('[data-act="remove"]').addEventListener("click", () => {
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify({ type: "queue_remove", item_id: item.id }));
+      }
+    });
+    tray.appendChild(row);
+  });
 }
 
 /* ---------- Rendering Messages & Approvals ---------- */
@@ -1460,7 +1585,16 @@ function createMessageRow(msg, msgKey) {
   bubble.className = "message-bubble";
 
   if (msg.role === "user") {
-    bubble.textContent = msg.content;
+    if (msg.usage && msg.usage.steered) {
+      const badge = document.createElement("div");
+      badge.className = "msg-steer-badge";
+      badge.textContent = "⚡ Steered mid-turn";
+      bubble.appendChild(badge);
+    }
+    const textEl = document.createElement("div");
+    textEl.className = "msg-user-text";
+    textEl.textContent = msg.content;
+    bubble.appendChild(textEl);
     if (msg.attachments && msg.attachments.length) {
       const attRow = document.createElement("div");
       attRow.className = "message-attachments";
@@ -1747,7 +1881,7 @@ function renderComposerChips() {
 function sendPrompt(overrides = {}) {
   const input = $("#prompt-input");
   const prompt = input.value.trim();
-  if ((!prompt && !state.pendingAttachments.length) || state.isStreaming) return;
+  if (!prompt && !state.pendingAttachments.length) return;
   if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
     showToast("Reconnecting to session…");
     resyncActiveSession({ forceReconnectWs: true });
@@ -1770,6 +1904,10 @@ function sendPrompt(overrides = {}) {
             crBackend !== "off" &&
             $("#composer-use-cloud-rev")?.checked
         );
+  const deliveryMode =
+    overrides.deliveryMode !== undefined
+      ? overrides.deliveryMode
+      : (state.deliveryMode || "queue");
 
   state.ws.send(
     JSON.stringify({
@@ -1779,8 +1917,18 @@ function sendPrompt(overrides = {}) {
       agent_role_id: roleId,
       orchestration_pipeline: pipelineId,
       use_cloud_reviewer: useCloudRev,
+      delivery_mode: deliveryMode,
     })
   );
+
+  if (state.isStreaming) {
+    if (deliveryMode === "steer") {
+      showActivityBar("Steering agent with your hint…", "active");
+    } else {
+      showToast("Message queued — runs automatically next");
+    }
+  }
+
   input.value = "";
   input.style.height = "auto";
   state.pendingAttachments = [];
@@ -3565,6 +3713,17 @@ function bindEvents() {
       state.ws.send(JSON.stringify({ type: "cancel" }));
     }
   });
+  $$("[data-delivery-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setDeliveryMode(btn.dataset.deliveryMode);
+      const label =
+        state.deliveryMode === "steer"
+          ? "Steer mode: messages sent while running will immediately pivot the agent"
+          : "Queue mode: messages sent while running will queue up and run next";
+      showToast(label);
+    });
+  });
+  setDeliveryMode(state.deliveryMode);
 
   // Multimodal upload
   $("#file-upload-input").addEventListener("change", async (e) => {
