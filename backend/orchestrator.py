@@ -26,6 +26,12 @@ ORCHESTRATION_PIPELINES: list[dict[str, Any]] = [
         "roles": ["coder", "reviewer"],
     },
     {
+        "id": "boss_review",
+        "name": "Boss → Review",
+        "description": "Boss delegates focused low-context subtasks to specialists, then Reviewer audits the final diff.",
+        "roles": ["boss", "reviewer"],
+    },
+    {
         "id": "code_test_review",
         "name": "Code → Test → Review",
         "description": "Coder implements, Tester verifies entrypoints & tests, Reviewer audits the diff.",
@@ -79,10 +85,18 @@ def _build_stage_prompt(
             "Inspect the relevant files and produce a concise, file-by-file implementation plan "
             "for the Coder. Call out existing imports/contracts that must be preserved. Do NOT edit files."
         )
+    elif role.id == "boss":
+        parts.append(
+            "## Your Task (Boss / Lead Orchestrator)\n"
+            "Break this request into small, focused subtasks and delegate implementation/verification via "
+            "`delegate_to_specialist(role_id, task)` so each specialist runs with fresh, low context. "
+            "Ensure real files are created/modified on disk, then summarize exact files changed for the Reviewer."
+        )
     elif role.id == "coder":
         parts.append(
             "## Your Task (Coder)\n"
             "Implement the request (following the Planner's plan if provided) using minimal, surgical edits. "
+            "Verify real workspace paths on disk (`list_dir`) and create any missing directories/files before editing. "
             "Preserve all existing working code and imports. Summarize the exact files you modified."
         )
     elif role.id == "tester":
@@ -174,7 +188,7 @@ async def run_orchestrated_workflow(
             and not settings.demo_mode
         ):
             coder_summary = next(
-                (s["content"] for s in reversed(completed_steps) if s["role_id"] == "coder"),
+                (s["content"] for s in reversed(completed_steps) if s["role_id"] in ("coder", "boss")),
                 "",
             )
             try:

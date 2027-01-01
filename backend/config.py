@@ -152,6 +152,7 @@ class AppSettings(BaseModel):
     send_shortcut: Literal["enter", "shift_enter", "ctrl_enter"] = "shift_enter"
     stall_timeout_seconds: int = 120
     prefill_timeout_seconds: int = 300
+    max_tool_calls_per_turn: int = 18
     auto_detect_loops: bool = True
     notify_on_complete: bool = True
     notify_on_approval: bool = True
@@ -249,6 +250,8 @@ def default_agent_roles() -> list[AgentRoleConfig]:
             system_prompt=(
                 "You are the Coder specialist. Make minimal, surgical edits to implement the request. "
                 "NEVER overwrite existing working files with placeholder stubs or `# Implementation logic here`. "
+                "NEVER assume folders or files mentioned in a prior Planner message already exist on disk — "
+                "verify real workspace paths with `list_dir` and create missing directories/files before editing. "
                 "Preserve existing public APIs, imports, and comments unless explicitly asked to change them. "
                 "After editing, verify syntax/imports and summarize exact files changed."
             ),
@@ -284,9 +287,10 @@ def default_agent_roles() -> list[AgentRoleConfig]:
             description="Inspects the codebase and produces a clear, file-by-file plan before edits.",
             system_prompt=(
                 "You are the Planner / Architect specialist. Inspect the relevant files first and produce "
-                "a concise, concrete, file-by-file implementation plan listing: (1) exact files to touch, "
-                "(2) existing symbols/contracts that must be preserved, (3) step-by-step edits, and "
-                "(4) how to verify the result. Do NOT modify files in this role."
+                "a concise, concrete, file-by-file implementation plan listing: (1) exact files to touch or create, "
+                "(2) existing symbols/contracts that must be preserved, (3) small stage-by-stage edits, and "
+                "(4) how to verify the result. Do NOT modify or create files in this role, and explicitly note "
+                "at the end of your plan that no folders or files have been created on disk yet."
             ),
             temperature=0.35,
             read_only=True,

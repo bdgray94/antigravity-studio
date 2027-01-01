@@ -372,12 +372,17 @@ async function requestOrTestNotifications() {
   showToast("Test notification sent");
 }
 
-function showActivityBar(text, mode = "active", { showRetry = false, showHandoff = false } = {}) {
+function showActivityBar(
+  text,
+  mode = "active",
+  { showRetry = false, showHandoff = false, showContinue = false } = {}
+) {
   const bar = $("#activity-bar");
   const dot = $("#activity-dot");
   const label = $("#activity-text");
   const retryBtn = $("#btn-retry-turn");
   const handoffBtn = $("#btn-handoff-turn");
+  const continueBtn = $("#btn-continue-turn");
   if (!bar) return;
 
   bar.classList.remove("hidden", "slow", "stalled");
@@ -389,6 +394,7 @@ function showActivityBar(text, mode = "active", { showRetry = false, showHandoff
   label.textContent = text;
   if (retryBtn) retryBtn.classList.toggle("hidden", !showRetry);
   if (handoffBtn) handoffBtn.classList.toggle("hidden", !showHandoff);
+  if (continueBtn) continueBtn.classList.toggle("hidden", !showContinue);
 }
 
 function hideActivityBar() {
@@ -425,6 +431,13 @@ function formatHeartbeatText(ev) {
     return `${reason}${timeoutNote}`;
   }
   const parts = [`${label}…`, elapsed];
+  if (ev.tool_count > 0) {
+    parts.push(
+      ev.max_tool_calls > 0
+        ? `${ev.tool_count}/${ev.max_tool_calls} tools`
+        : `${ev.tool_count} tools`
+    );
+  }
   if (ev.est_tokens > 0) {
     const rate = ev.tok_per_sec > 0 ? ` (${ev.tok_per_sec} tok/s)` : "";
     parts.push(`~${ev.est_tokens} tok${rate}`);
@@ -1176,7 +1189,16 @@ function handleWsEvent(ev) {
       state.isStreaming = false;
       state.streamDraft = null;
       state.streamDom = null;
-      hideActivityBar();
+      const pauseUsage = ev.message?.usage;
+      if (pauseUsage && pauseUsage.checkin_paused) {
+        showActivityBar(
+          pauseUsage.pause_summary || "Paused for check-in — review changes or click Continue",
+          "slow",
+          { showContinue: true }
+        );
+      } else {
+        hideActivityBar();
+      }
       if (ev.message && !state.messages.some((m) => m.id === ev.message.id)) {
         state.messages.push(ev.message);
       }
@@ -1193,8 +1215,16 @@ function handleWsEvent(ev) {
       refreshGitView();
       refreshReviewView();
       if (state.settings?.notify_on_complete !== false) {
-        const snippet = (ev.message?.content || "Response ready").replace(/[#*`]/g, "").trim();
-        notifyUser("Response Ready", snippet);
+        if (pauseUsage && pauseUsage.checkin_paused) {
+          notifyUser(
+            "Agent Paused for Check-In",
+            pauseUsage.pause_summary || "Reached safety limit — review changes before continuing.",
+            { urgent: true }
+          );
+        } else {
+          const snippet = (ev.message?.content || "Response ready").replace(/[#*`]/g, "").trim();
+          notifyUser("Response Ready", snippet);
+        }
       }
       const crCfg = state.settings?.cloud_reviewer;
       if (
@@ -2496,7 +2526,63 @@ async function runCloudReview({ filePath = "", silentStart = false } = {}) {
     }
     if (btnFile) {
       btnFile.disabled = false;
-      btnFile.textContent = "☁️ Review";
+      btnFile.textContent = "☁️ Cloud";
+    }
+  }
+}
+
+async function runLocalReview({ filePath = "" } = {}) {
+  if (!state.activeProjectId) {
+    showToast("Select a project first.");
+    return;
+  }
+  if (_cloudReviewInFlight) {
+    showToast("A review is already running…");
+    return;
+  }
+  _cloudReviewInFlight = true;
+  const btnAll = $("#btn-local-review");
+  const btnFile = $("#btn-review-local-file");
+  if (btnAll) {
+    btnAll.disabled = true;
+    btnAll.textContent = "🔍 Reviewing…";
+  }
+  if (btnFile) {
+    btnFile.disabled = true;
+    btnFile.textContent = "🔍 …";
+  }
+  showToast(
+    filePath
+      ? `Running Local Reviewer on ${filePath}…`
+      : "Running Local Reviewer on workspace diff (0 cloud tokens)…"
+  );
+
+  try {
+    const res = await apiFetch(`/api/projects/${state.activeProjectId}/local-review`, {
+      method: "POST",
+      body: JSON.stringify({
+        session_id: state.activeSessionId || undefined,
+        file_path: filePath || "",
+      }),
+    });
+    closeReviewDiff();
+    renderCloudReviewCard(res);
+    if (res.ok) {
+      showToast(`Local Review: ${res.verdict}`);
+    } else {
+      showToast(res.message || "Local Review finished");
+    }
+  } catch (err) {
+    showToast(`Local Review failed: ${err.message}`);
+  } finally {
+    _cloudReviewInFlight = false;
+    if (btnAll) {
+      btnAll.disabled = false;
+      btnAll.textContent = "🔍 Local Review";
+    }
+    if (btnFile) {
+      btnFile.disabled = false;
+      btnFile.textContent = "🔍 Local";
     }
   }
 }
@@ -2665,6 +2751,9 @@ function openSettingsModal() {
   $("#setting-compaction-threshold").value = state.settings.compaction_threshold || 28000;
   $("#setting-stall-timeout").value = state.settings.stall_timeout_seconds ?? 120;
   $("#setting-prefill-timeout").value = state.settings.prefill_timeout_seconds ?? 300;
+  if ($("#setting-max-tool-calls")) {
+    $("#setting-max-tool-calls").value = state.settings.max_tool_calls_per_turn ?? 18;
+  }
   $("#setting-auto-detect-loops").checked = state.settings.auto_detect_loops !== false;
   $("#setting-notify-complete").checked = state.settings.notify_on_complete !== false;
   $("#setting-notify-approval").checked = state.settings.notify_on_approval !== false;
@@ -3514,6 +3603,13 @@ function bindEvents() {
   // Theme, Notifications & Inspector toggles
   $("#btn-notifications").addEventListener("click", requestOrTestNotifications);
   $("#btn-test-notification").addEventListener("click", requestOrTestNotifications);
+  $("#btn-continue-turn")?.addEventListener("click", () => {
+    if (state.isStreaming) return;
+    $("#prompt-input").value =
+      "Continue from where you paused. Verify what is already written on disk first, then proceed with the next focused step.";
+    hideActivityBar();
+    sendPrompt();
+  });
   $("#btn-retry-turn").addEventListener("click", () => {
     if (!state.lastFailedPrompt || state.isStreaming) return;
     $("#prompt-input").value = state.lastFailedPrompt;
@@ -3617,8 +3713,17 @@ function bindEvents() {
     }
   });
 
+  $("#btn-local-review")?.addEventListener("click", () => {
+    runLocalReview();
+  });
+
   $("#btn-cloud-review")?.addEventListener("click", () => {
     runCloudReview();
+  });
+
+  $("#btn-review-local-file")?.addEventListener("click", () => {
+    if (!state.reviewOpenPath) return;
+    runLocalReview({ filePath: state.reviewOpenPath });
   });
 
   $("#btn-review-cloud-file")?.addEventListener("click", () => {
@@ -4244,6 +4349,11 @@ function bindEvents() {
       0,
       parseInt($("#setting-prefill-timeout").value, 10) || 0
     );
+    const maxToolsRaw = $("#setting-max-tool-calls")?.value;
+    const maxToolsVal =
+      maxToolsRaw !== undefined && maxToolsRaw !== ""
+        ? Math.max(0, parseInt(maxToolsRaw, 10) || 0)
+        : 18;
     const payload = {
       active_profile_id: $("#profile-select").value,
       profiles: state.settings.profiles,
@@ -4252,6 +4362,7 @@ function bindEvents() {
       compaction_threshold: compactionVal,
       stall_timeout_seconds: stallVal,
       prefill_timeout_seconds: prefillVal,
+      max_tool_calls_per_turn: maxToolsVal,
       auto_detect_loops: $("#setting-auto-detect-loops").checked,
       notify_on_complete: $("#setting-notify-complete").checked,
       notify_on_approval: $("#setting-notify-approval").checked,

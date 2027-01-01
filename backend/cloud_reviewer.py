@@ -23,10 +23,11 @@ from typing import Any, Optional
 
 import httpx
 
-from .config import CloudReviewerConfig
+from .config import AppSettings, CloudReviewerConfig, get_active_profile, get_agent_role
 from .workspace_fs import get_file_review_diff
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>\s*", re.IGNORECASE)
 _QUOTA_PATTERNS = (
     "429",
     "quota",
@@ -541,3 +542,137 @@ async def run_cloud_review(
             else (primary_error or "Cloud review failed.")
         ),
     }
+
+
+async def run_local_review(
+    settings: AppSettings,
+    workspace_path: str,
+    file_path: str = "",
+    user_prompt: str = "",
+    assistant_summary: str = "",
+) -> dict[str, Any]:
+    """Run an on-demand diff review using the configured Local Reviewer role's model (0 cloud tokens)."""
+    reviewer_role = get_agent_role(settings, "reviewer")
+    profile = None
+    if reviewer_role and (reviewer_role.model_profile_id or "").strip():
+        target_pid = reviewer_role.model_profile_id.strip()
+        profile = next((p for p in settings.profiles if p.id == target_pid), None)
+    if profile is None:
+        profile = get_active_profile(settings)
+
+    if profile is None or profile.provider != "openai":
+        return {
+            "ok": False,
+            "quota_exhausted": False,
+            "verdict": "ERROR",
+            "message": (
+                "Local Reviewer requires an OpenAI-compatible local profile (Ollama / LM Studio / MLX). "
+                "Assign one to the Reviewer role in Settings → Multi-Agent Specialist Roster."
+            ),
+        }
+
+    base_url = (profile.base_url or "").strip().rstrip("/")
+    model = (profile.model or "").strip()
+    if not base_url or not model:
+        return {
+            "ok": False,
+            "quota_exhausted": False,
+            "verdict": "ERROR",
+            "message": "The Local Reviewer's model profile is missing a Base URL or Model name.",
+        }
+
+    max_diff_chars = max(4000, int(settings.cloud_reviewer.max_diff_chars or 14000))
+    packet = await asyncio.to_thread(
+        build_review_packet,
+        workspace_path,
+        max_diff_chars,
+        file_path,
+        user_prompt,
+        assistant_summary,
+    )
+    if not packet["has_content"]:
+        return {
+            "ok": False,
+            "quota_exhausted": False,
+            "verdict": "NO CHANGES",
+            "message": "No workspace diff or recent local output found to review.",
+        }
+
+    temp = (
+        float(reviewer_role.temperature)
+        if (reviewer_role is not None and reviewer_role.temperature is not None)
+        else 0.15
+    )
+    url = f"{base_url}/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if (profile.api_key or "").strip():
+        headers["Authorization"] = f"Bearer {profile.api_key.strip()}"
+
+    payload = {
+        "model": model,
+        "temperature": max(0.0, min(temp, 1.0)),
+        "max_tokens": 1536,
+        "messages": [
+            {"role": "system", "content": REVIEW_SYSTEM_PROMPT},
+            {"role": "user", "content": packet["packet_text"]},
+        ],
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "quota_exhausted": False,
+            "verdict": "ERROR",
+            "message": f"Could not reach Local Reviewer at {base_url} ({exc}). Is Ollama running?",
+        }
+
+    if resp.status_code != 200:
+        return {
+            "ok": False,
+            "quota_exhausted": False,
+            "verdict": "ERROR",
+            "message": f"Local Reviewer HTTP {resp.status_code}: {resp.text[:320]}",
+        }
+
+    try:
+        data = resp.json()
+        choices = data.get("choices") or []
+        msg = (choices[0].get("message") or {}) if choices else {}
+        raw_text = str(msg.get("content") or "").strip()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "quota_exhausted": False,
+            "verdict": "ERROR",
+            "message": f"Invalid response from Local Reviewer: {exc}",
+        }
+
+    review_md = _THINK_TAG_RE.sub("", raw_text).strip()
+    if not review_md:
+        return {
+            "ok": False,
+            "quota_exhausted": False,
+            "verdict": "ERROR",
+            "message": "Local Reviewer returned an empty review.",
+        }
+
+    return {
+        "ok": True,
+        "quota_exhausted": False,
+        "backend_used": "local_reviewer",
+        "backend_label": f"Local Reviewer ({profile.name})",
+        "model_used": model,
+        "fallback_used": False,
+        "primary_error": "",
+        "verdict": _extract_verdict(review_md),
+        "lessons": _extract_lessons(review_md),
+        "review_markdown": review_md,
+        "diff_chars": packet["diff_chars"],
+        "truncated": packet["truncated"],
+        "est_input_tokens": packet["est_input_tokens"],
+        "file_path": file_path.strip(),
+    }
+

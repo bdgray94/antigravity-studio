@@ -44,6 +44,7 @@ from .cloud_reviewer import (
     _today_str as _reviewer_today_str,
     get_cloud_reviewer_status,
     run_cloud_review,
+    run_local_review,
 )
 from .config import (
     UPLOADS_DIR,
@@ -363,6 +364,7 @@ class SettingsUpdateRequest(BaseModel):
     send_shortcut: Optional[str] = None
     stall_timeout_seconds: Optional[int] = None
     prefill_timeout_seconds: Optional[int] = None
+    max_tool_calls_per_turn: Optional[int] = None
     auto_detect_loops: Optional[bool] = None
     notify_on_complete: Optional[bool] = None
     notify_on_approval: Optional[bool] = None
@@ -416,6 +418,8 @@ async def update_settings(
         settings.stall_timeout_seconds = max(0, int(req.stall_timeout_seconds))
     if req.prefill_timeout_seconds is not None:
         settings.prefill_timeout_seconds = max(0, int(req.prefill_timeout_seconds))
+    if req.max_tool_calls_per_turn is not None:
+        settings.max_tool_calls_per_turn = max(0, int(req.max_tool_calls_per_turn))
     if req.auto_detect_loops is not None:
         settings.auto_detect_loops = req.auto_detect_loops
     if req.notify_on_complete is not None:
@@ -1143,6 +1147,41 @@ async def api_project_cloud_review(
     return result
 
 
+@app.post("/api/projects/{project_id}/local-review")
+async def api_local_review(
+    project_id: str,
+    req: CloudReviewRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    user_prompt = (req.user_prompt or "").strip()
+    assistant_summary = (req.assistant_summary or "").strip()
+
+    if req.session_id and (not user_prompt or not assistant_summary):
+        try:
+            msgs = await storage.list_messages(req.session_id)
+            for msg in reversed(msgs):
+                if not assistant_summary and msg.get("role") == "assistant" and msg.get("content"):
+                    assistant_summary = str(msg["content"])
+                elif not user_prompt and msg.get("role") == "user" and msg.get("content"):
+                    user_prompt = str(msg["content"])
+                if user_prompt and assistant_summary:
+                    break
+        except Exception:
+            pass
+
+    return await run_local_review(
+        settings=settings,
+        workspace_path=proj["path"],
+        file_path=req.file_path or "",
+        user_prompt=user_prompt,
+        assistant_summary=assistant_summary,
+    )
+
+
 # ---------- Global Memory & Ollama Modelfile Studio ----------
 
 
@@ -1627,9 +1666,21 @@ async def ws_session(
                                 res_usage["agent_role_id"] = chosen_role.id
                                 res_usage["agent_role_name"] = chosen_role.name
                                 res_usage["agent_role_icon"] = chosen_role.icon
+                                res_usage["read_only"] = bool(chosen_role.read_only)
                                 if snap.get("orchestration_steps"):
                                     res_usage["orchestration_steps"] = list(snap["orchestration_steps"])
                                 result["usage"] = res_usage
+                                if chosen_role.read_only and not res_usage.get("checkin_paused"):
+                                    base_content = (result.get("content") or "").rstrip()
+                                    ro_banner = (
+                                        f"> {chosen_role.icon or '🧭'} **Read-Only Mode ({chosen_role.name}):** "
+                                        "No folders or files were created or modified on disk during this turn. "
+                                        "Switch to **⚡ Coder** (or a Team) when you're ready to implement changes."
+                                    )
+                                    if "Read-Only Mode (" not in base_content:
+                                        result["content"] = (
+                                            f"{base_content}\n\n{ro_banner}" if base_content else ro_banner
+                                        )
                         if snap.get("steered") or session_id in session_steering_flags:
                             return
                         assistant_msg = await storage.add_message(
@@ -1657,7 +1708,7 @@ async def ws_session(
                                 "session": updated_session,
                             },
                         )
-                        completed_cleanly = True
+                        completed_cleanly = not bool(usage.get("checkin_paused"))
                     except asyncio.CancelledError:
                         if active_turns.get(session_id) is snap:
                             active_turns.pop(session_id, None)

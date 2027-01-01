@@ -919,7 +919,12 @@ class AgentSessionManager:
             )
             runtime.current_task = task
             try:
-                return await task
+                result = await task
+                if (result.get("usage") or {}).get("checkin_paused"):
+                    # Stop the underlying SDK process cleanly so Ollama halts immediately;
+                    # saved trajectory + files on disk stay intact for the next turn.
+                    await self.close_session(session_id)
+                return result
             except (TurnStalledError, SdkFatalStepError):
                 # Reset the stuck/failed SDK subprocess so the next retry starts fresh
                 await self.close_session(session_id)
@@ -971,11 +976,20 @@ class AgentSessionManager:
 
         stall_timeout = max(0, int(settings.stall_timeout_seconds or 0))
         prefill_timeout = max(0, int(getattr(settings, "prefill_timeout_seconds", 300) or 0))
+        max_tool_calls = max(0, int(getattr(settings, "max_tool_calls_per_turn", 18) or 0))
         detect_loops = bool(settings.auto_detect_loops)
 
         loop = asyncio.get_running_loop()
         sdk_fatal_exc: list[SdkFatalStepError] = []
         stream_tasks: list[asyncio.Task[Any]] = []
+        pause_info: list[dict[str, Any]] = []
+
+        def _trigger_checkin_pause(reason: str, summary: str, note: str) -> None:
+            if not pause_info:
+                pause_info.append({"reason": reason, "summary": summary, "note": note})
+            for t in stream_tasks:
+                if not t.done():
+                    t.cancel()
 
         def _on_sdk_fatal_error(msg: str) -> None:
             if not sdk_fatal_exc:
@@ -1009,6 +1023,7 @@ class AgentSessionManager:
         text_chunks: list[str] = []
         thought_chunks: list[str] = []
         tool_calls_log: list[dict[str, Any]] = []
+        recent_tool_sigs: list[str] = []
         thought_tail = ""
         text_tail = ""
         stop_heartbeat = asyncio.Event()
@@ -1060,6 +1075,52 @@ class AgentSessionManager:
                 turn_state["last_token_at"] = None
                 turn_state["tool_count"] += 1
                 await emit({"type": "tool_call", "tool_call": entry})
+
+                # Detect identical or alternating A-B-A-B-A-B agentic tool loops
+                if detect_loops:
+                    try:
+                        sig = f"{tool_name}:{json.dumps(raw_args, sort_keys=True, default=str)[:260]}"
+                    except Exception:
+                        sig = tool_name
+                    recent_tool_sigs.append(sig)
+                    if len(recent_tool_sigs) > 8:
+                        recent_tool_sigs.pop(0)
+                    repeated_same = (
+                        len(recent_tool_sigs) >= 4
+                        and len(set(recent_tool_sigs[-4:])) == 1
+                    )
+                    alternating_ab = (
+                        len(recent_tool_sigs) >= 6
+                        and recent_tool_sigs[-6] == recent_tool_sigs[-4] == recent_tool_sigs[-2]
+                        and recent_tool_sigs[-5] == recent_tool_sigs[-3] == recent_tool_sigs[-1]
+                        and recent_tool_sigs[-6] != recent_tool_sigs[-5]
+                    )
+                    if repeated_same or alternating_ab:
+                        _trigger_checkin_pause(
+                            reason="tool_loop",
+                            summary=f"Paused — repeated `{tool_name}` tool loop detected",
+                            note=(
+                                f"⏸️ **Check-In Pause (Tool Loop Detected):** The agent repeated `{tool_name}` "
+                                f"in a loop ({turn_state['tool_count']} tool calls so far). "
+                                "All edits already written to disk are preserved. Check the **Review / Files** tab "
+                                "and send a steering hint or click **Continue** to proceed."
+                            ),
+                        )
+                        return
+
+                # Enforce configurable per-turn tool-call check-in cap
+                if max_tool_calls > 0 and turn_state["tool_count"] >= max_tool_calls:
+                    _trigger_checkin_pause(
+                        reason="max_tool_calls",
+                        summary=f"Paused for check-in ({turn_state['tool_count']}/{max_tool_calls} tool calls)",
+                        note=(
+                            f"⏸️ **Check-In Pause:** Reached your safety limit of **{max_tool_calls} tool calls** "
+                            "for a single turn so the agent checks in before continuing. "
+                            "All changes made so far are preserved on disk — inspect the **Review / Files** tab, "
+                            "then click **Continue** or reply with feedback."
+                        ),
+                    )
+                    return
 
         async def stream_text() -> None:
             nonlocal text_tail
@@ -1165,8 +1226,23 @@ class AgentSessionManager:
                         "est_tokens": est_tokens,
                         "tok_per_sec": tok_per_sec,
                         "effective_timeout": effective_timeout,
+                        "tool_count": turn_state["tool_count"],
+                        "max_tool_calls": max_tool_calls,
                     }
                 )
+
+                # Hard single-turn runaway token safety cap (prevents multi-million token runaways)
+                if detect_loops and est_tokens >= 32000:
+                    _trigger_checkin_pause(
+                        reason="runaway_tokens",
+                        summary=f"Paused for check-in (~{est_tokens:,} generated tokens in one turn)",
+                        note=(
+                            f"⏸️ **Check-In Pause (Runaway Output Guard):** This single turn generated "
+                            f"~**{est_tokens:,} tokens**, so Studio paused to check in before burning more GPU time. "
+                            "Inspect the progress in **Review / Files**, then click **Continue** or reply with feedback."
+                        ),
+                    )
+                    break
 
                 if effective_timeout > 0 and not waiting_approval and idle >= effective_timeout:
                     phase_label = (
@@ -1197,13 +1273,16 @@ class AgentSessionManager:
                 t.cancel()
             raise
         except asyncio.CancelledError:
-            if sdk_fatal_exc:
+            if pause_info:
+                pass
+            elif sdk_fatal_exc:
                 raise sdk_fatal_exc[0] from None
-            if stalled_exc:
+            elif stalled_exc:
                 raise stalled_exc[0] from None
-            for t in stream_tasks:
-                t.cancel()
-            raise
+            else:
+                for t in stream_tasks:
+                    t.cancel()
+                raise
         finally:
             root_logger.removeHandler(sdk_log_handler)
             stop_heartbeat.set()
@@ -1223,8 +1302,20 @@ class AgentSessionManager:
                 "total_tokens": getattr(meta, "total_token_count", 0) or 0,
             }
 
+        final_text = "".join(text_chunks)
+        if pause_info:
+            info = pause_info[0]
+            usage["checkin_paused"] = True
+            usage["pause_reason"] = info["reason"]
+            usage["pause_summary"] = info["summary"]
+            final_text = (
+                f"{final_text.rstrip()}\n\n> {info['note']}"
+                if final_text.strip()
+                else f"> {info['note']}"
+            )
+
         return {
-            "content": "".join(text_chunks),
+            "content": final_text,
             "thoughts": "".join(thought_chunks),
             "tool_calls": tool_calls_log,
             "usage": usage,

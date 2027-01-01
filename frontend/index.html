@@ -148,6 +148,7 @@
           <span id="activity-text" class="activity-text">Working…</span>
         </div>
         <div class="activity-actions">
+          <button id="btn-continue-turn" type="button" class="btn btn-primary btn-xs hidden" title="Resume from check-in pause">Continue Working</button>
           <button id="btn-handoff-turn" type="button" class="btn btn-primary btn-xs hidden" title="Summarize into Project Memory and start a clean session">Continue in New Session</button>
           <button id="btn-retry-turn" type="button" class="btn btn-primary btn-xs hidden">Retry</button>
           <button id="btn-reset-runtime" type="button" class="btn btn-ghost btn-xs" title="Force-restart the local SDK process without losing chat history">Reset Agent</button>
@@ -163,6 +164,7 @@
               <option value="">Single Agent</option>
               <option value="plan_code_review">🤖 Team: Plan → Code → Review</option>
               <option value="code_review">🤖 Team: Code → Review</option>
+              <option value="boss_review">👔 Team: Boss → Review</option>
               <option value="code_test_review">🤖 Team: Code → Test → Review</option>
               <option value="plan_code_test_review">🤖 Full Team (Plan → Code → Test → Review)</option>
             </select>
@@ -251,6 +253,9 @@
           <div class="review-toolbar">
             <div id="review-summary-stats" class="review-summary-stats muted small-text">No changes</div>
             <div class="review-toolbar-right">
+              <button id="btn-local-review" type="button" class="btn btn-secondary btn-xs" title="Audit changes using your configured Local Reviewer model (0 cloud tokens)">
+                🔍 Local Review
+              </button>
               <button id="btn-cloud-review" type="button" class="btn btn-secondary btn-xs" title="Verify local LLM changes with your configured Cloud Reviewer (Antigravity CLI / Gemini / OpenRouter)">
                 ☁️ Cloud Review
               </button>
@@ -283,7 +288,8 @@
             </button>
             <span id="review-diff-filename" class="viewer-filename mono">file.py</span>
             <div class="viewer-actions">
-              <button id="btn-review-cloud-file" type="button" class="btn btn-secondary btn-xs" title="Run Cloud Reviewer on this file's diff only">☁️ Review</button>
+              <button id="btn-review-local-file" type="button" class="btn btn-secondary btn-xs" title="Run Local Reviewer on this file's diff only (0 cloud tokens)">🔍 Local</button>
+              <button id="btn-review-cloud-file" type="button" class="btn btn-secondary btn-xs" title="Run Cloud Reviewer on this file's diff only">☁️ Cloud</button>
               <button id="btn-review-open-editor" type="button" class="btn btn-ghost btn-xs" title="Open in editor">Edit</button>
               <button id="btn-review-ask-agent" type="button" class="btn btn-ghost btn-xs" title="Ask agent about this file">@Ask</button>
               <button id="btn-review-revert" type="button" class="btn btn-danger btn-xs" title="Revert changes to this file">Revert</button>
@@ -852,13 +858,17 @@
               <label for="setting-prefill-timeout">Prefill Grace Timeout (sec, 0 = off)</label>
               <input id="setting-prefill-timeout" class="input mono" type="number" min="0" max="1200" step="30" value="300" />
             </div>
+            <div class="field">
+              <label for="setting-max-tool-calls">Max Tool Calls / Turn (Check-In Cap, 0 = off)</label>
+              <input id="setting-max-tool-calls" class="input mono" type="number" min="0" max="200" step="2" value="18" />
+            </div>
           </div>
           <div>
             <button id="btn-test-notification" type="button" class="btn btn-secondary btn-sm">Enable / Test Notification</button>
           </div>
           <label class="checkbox-row">
             <input id="setting-auto-detect-loops" type="checkbox" />
-            <span>Auto-stop model repetition loops (e.g. <code>&lt;|channel|&gt;</code>) and reset runtime</span>
+            <span>Auto-stop text/tool repetition loops &amp; runaway single-turn output (32k tok guard)</span>
           </label>
           <label class="checkbox-row">
             <input id="setting-notify-complete" type="checkbox" />
