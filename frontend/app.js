@@ -57,6 +57,9 @@ const state = {
   agentRolesDraft: [],
   deliveryMode: localStorage.getItem("ag_delivery_mode") || "queue",
   queuedMessages: [],
+  blueprintData: null,
+  blueprintPollTimer: null,
+  blueprintLastJob: null,
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -569,7 +572,16 @@ async function selectProject(projectId) {
   }
   renderSessions();
   await selectSession(state.sessions[0].id);
-  await Promise.all([refreshFileTree(), refreshGitView(), refreshReviewView()]);
+  if (state.blueprintPollTimer) {
+    clearInterval(state.blueprintPollTimer);
+    state.blueprintPollTimer = null;
+  }
+  await Promise.all([
+    refreshFileTree(),
+    refreshGitView(),
+    refreshReviewView(),
+    refreshBlueprintView(),
+  ]);
   checkProjectSetupStatus(projectId);
 }
 
@@ -2636,6 +2648,359 @@ function sendCloudReviewFixesToLocalAgent() {
   sendPrompt({ roleId: "coder", pipelineId: "", useCloudReviewer: false });
 }
 
+/* ---------- Architect Boss Blueprint & Stateless Micro-Task Runner ---------- */
+
+async function refreshBlueprintView() {
+  if (!state.activeProjectId) return;
+  try {
+    const data = await apiFetch(`/api/projects/${state.activeProjectId}/blueprint`);
+    state.blueprintData = data;
+    const tasks = data?.todo?.tasks || [];
+    const openCount = tasks.filter((t) => !t.done).length;
+    const badge = $("#tasks-tab-badge");
+    if (badge) {
+      badge.textContent = String(openCount);
+      badge.classList.toggle("hidden", openCount === 0);
+    }
+
+    const metaEl = $("#bp-stack-meta");
+    if (metaEl) {
+      const agyStatus = data.agy_cli_found ? "agy ✓" : "agy not found";
+      const coderLabel = data.coder_model ? `Coder: ${data.coder_model}` : "Local Coder";
+      metaEl.textContent = `${agyStatus} · ${coderLabel}`;
+    }
+
+    const modelInput = $("#bp-architect-model");
+    if (modelInput && !modelInput.value && data.agy_cli_model) {
+      modelInput.value = data.agy_cli_model;
+    }
+
+    renderBlueprintTasks();
+
+    if (data.job) {
+      state.blueprintLastJob = data.job;
+      renderBlueprintJobBanner(data.job);
+      if (data.job.running) {
+        startBlueprintJobPolling();
+      }
+    }
+  } catch (err) {
+    const list = $("#bp-task-list");
+    if (list) {
+      list.innerHTML = `<p class="error-text small-text" style="padding:8px">${escapeHtml(err.message)}</p>`;
+    }
+  }
+}
+
+function renderBlueprintTasks() {
+  const list = $("#bp-task-list");
+  if (!list) return;
+  const todo = state.blueprintData?.todo;
+  const tasks = todo?.tasks || [];
+  const jobRunning = Boolean(state.blueprintLastJob?.running);
+  list.innerHTML = "";
+
+  if (!tasks.length) {
+    list.innerHTML = `
+      <div class="muted small-text" style="padding:10px;line-height:1.55">
+        <strong>No micro-tasks in <code>TODO.md</code> yet.</strong><br/>
+        1. Describe a feature above and click <strong>✨ Build Skeleton</strong> — Architect Boss (Google AI Pro) locks contracts, writes typed stubs, and populates atomic 1–2 file tasks.<br/>
+        2. Click <strong>▶ Run</strong> on one task at a time to execute it in a <strong>fresh, stateless</strong> local Coder session with Scope Guard + Zero-Token Verification Gate (up to 3 retries).
+      </div>
+    `;
+    return;
+  }
+
+  for (const task of tasks) {
+    const card = document.createElement("div");
+    card.className = `bp-task-card${task.done ? " is-done" : ""}`;
+
+    const allowedHtml = (task.allowed_files || [])
+      .map((f) => `<span class="bp-file-pill is-allowed" title="Allowed to edit">✏️ ${escapeHtml(f)}</span>`)
+      .join("");
+    const roHtml = (task.readonly_files || [])
+      .map((f) => `<span class="bp-file-pill is-readonly" title="Read-only context">🔒 ${escapeHtml(f)}</span>`)
+      .join("");
+
+    card.innerHTML = `
+      <div class="bp-task-head">
+        <label class="bp-task-title-row" style="cursor:pointer">
+          <input type="checkbox" ${task.done ? "checked" : ""} data-act="toggle" />
+          <span class="bp-task-id">${escapeHtml(task.id)}</span>
+          <span>${escapeHtml(task.title)}</span>
+        </label>
+        <button type="button" class="btn btn-primary btn-xs" data-act="run" ${jobRunning ? "disabled" : ""} title="Run this micro-task in a fresh stateless local Coder session with verification gate">
+          ${task.done ? "↻ Re-run" : "▶ Run"}
+        </button>
+      </div>
+      ${task.goal ? `<div class="bp-task-goal">${escapeHtml(task.goal)}</div>` : ""}
+      ${(allowedHtml || roHtml) ? `<div class="bp-task-meta">${allowedHtml}${roHtml}</div>` : ""}
+      ${task.verify_command ? `<div class="bp-verify-cmd" title="Zero-token verification gate">$ ${escapeHtml(task.verify_command)}</div>` : ""}
+    `;
+
+    card.querySelector('[data-act="toggle"]').addEventListener("change", async (e) => {
+      try {
+        await apiFetch(
+          `/api/projects/${state.activeProjectId}/blueprint/tasks/${encodeURIComponent(task.id)}/toggle`,
+          { method: "POST", body: JSON.stringify({ done: Boolean(e.target.checked) }) }
+        );
+        await refreshBlueprintView();
+      } catch (err) {
+        showToast(`Failed to update task: ${err.message}`);
+      }
+    });
+
+    card.querySelector('[data-act="run"]').addEventListener("click", () => {
+      runBlueprintTask(task.id);
+    });
+
+    list.appendChild(card);
+  }
+}
+
+function renderBlueprintJobBanner(job) {
+  const banner = $("#bp-job-banner");
+  const titleEl = $("#bp-job-title");
+  const logsEl = $("#bp-job-logs");
+  const warnEl = $("#bp-job-warnings");
+  const escalateBtn = $("#btn-bp-escalate");
+  if (!banner || !titleEl || !logsEl) return;
+
+  if (!job) {
+    banner.classList.add("hidden");
+    return;
+  }
+
+  banner.classList.remove("hidden", "is-failed", "is-verified");
+  if (!job.running && job.verified) banner.classList.add("is-verified");
+  if (!job.running && job.needs_escalation) banner.classList.add("is-failed");
+
+  titleEl.textContent = job.detail || `Micro-task [${job.task_id || ""}]`;
+
+  if (warnEl) {
+    const warns = job.scope_warnings || [];
+    if (warns.length) {
+      warnEl.classList.remove("hidden");
+      warnEl.textContent = warns.join(" | ");
+    } else {
+      warnEl.classList.add("hidden");
+      warnEl.textContent = "";
+    }
+  }
+
+  const logLines = [...(job.logs || [])];
+  if (job.verify_output) {
+    logLines.push("--- Verification Output ---", job.verify_output);
+  }
+  logsEl.textContent = logLines.join("\n");
+  logsEl.scrollTop = logsEl.scrollHeight;
+
+  if (escalateBtn) {
+    escalateBtn.classList.toggle("hidden", !(job.needs_escalation && !job.running));
+  }
+}
+
+function startBlueprintJobPolling() {
+  if (state.blueprintPollTimer) clearInterval(state.blueprintPollTimer);
+  const projId = state.activeProjectId;
+  state.blueprintPollTimer = setInterval(async () => {
+    if (!projId || state.activeProjectId !== projId) {
+      clearInterval(state.blueprintPollTimer);
+      state.blueprintPollTimer = null;
+      return;
+    }
+    try {
+      const res = await apiFetch(`/api/projects/${projId}/blueprint/job`);
+      const job = res?.job;
+      if (!job) {
+        clearInterval(state.blueprintPollTimer);
+        state.blueprintPollTimer = null;
+        return;
+      }
+      state.blueprintLastJob = job;
+      renderBlueprintJobBanner(job);
+      if (!job.running) {
+        clearInterval(state.blueprintPollTimer);
+        state.blueprintPollTimer = null;
+        await Promise.all([
+          refreshBlueprintView(),
+          refreshFileTree(),
+          refreshGitView(),
+          refreshReviewView(),
+        ]);
+        if (job.review_result) {
+          renderCloudReviewCard(job.review_result);
+        }
+        if (job.verified) {
+          showToast(`Task [${job.task_id}] passed verification ✓`);
+        } else if (job.needs_escalation) {
+          showToast(`Task [${job.task_id}] failed retries — click Escalate to Boss`);
+        }
+      }
+    } catch {
+      // ignore transient poll hiccup
+    }
+  }, 1500);
+}
+
+async function runBlueprintTask(taskId) {
+  if (!state.activeProjectId) return;
+  const autoRevert = Boolean($("#bp-auto-revert")?.checked);
+  const postReview = $("#bp-post-review")?.value || "none";
+  try {
+    const res = await apiFetch(
+      `/api/projects/${state.activeProjectId}/blueprint/tasks/${encodeURIComponent(taskId)}/run`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          max_retries: 3,
+          auto_revert_out_of_scope: autoRevert,
+          post_review: postReview,
+        }),
+      }
+    );
+    state.blueprintLastJob = res.job;
+    renderBlueprintJobBanner(res.job);
+    renderBlueprintTasks();
+    startBlueprintJobPolling();
+    showToast(`Running micro-task [${taskId}] in fresh local session…`);
+  } catch (err) {
+    showToast(`Could not start task: ${err.message}`);
+  }
+}
+
+async function runArchitectScaffold() {
+  if (!state.activeProjectId) {
+    showToast("Open a project first.");
+    return;
+  }
+  const feature = ($("#bp-feature-input")?.value || "").trim();
+  if (!feature) {
+    showToast("Describe the feature or milestone to scaffold first.");
+    return;
+  }
+  const modelOverride = ($("#bp-architect-model")?.value || "").trim();
+  const btn = $("#btn-bp-scaffold");
+  const statusEl = $("#bp-architect-status");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "👔 Scaffolding…";
+  }
+  if (statusEl) {
+    statusEl.classList.remove("hidden");
+    statusEl.textContent = "Architect Boss (Google AI Pro via agy) is auditing the repo, creating stub files, and writing TODO.md…";
+  }
+  showToast("Architect Boss (Google AI Pro) is building the skeleton…");
+
+  try {
+    const res = await apiFetch(`/api/projects/${state.activeProjectId}/blueprint/scaffold`, {
+      method: "POST",
+      body: JSON.stringify({
+        feature_description: feature,
+        model_override: modelOverride,
+      }),
+    });
+    if (statusEl) {
+      statusEl.classList.remove("hidden");
+      statusEl.textContent = res.ok
+        ? `✓ Scaffold ready (${res.model_used || "Google AI Pro"}):\n${res.output || ""}`
+        : `✕ ${res.message || "Architect scaffold failed."}`;
+    }
+    if (res.ok) {
+      $("#bp-feature-input").value = "";
+      showToast("Skeleton & TODO.md created!");
+      await Promise.all([
+        refreshBlueprintView(),
+        refreshFileTree(),
+        refreshGitView(),
+        refreshReviewView(),
+      ]);
+    } else {
+      showToast(res.message || "Architect scaffold failed");
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.classList.remove("hidden");
+      statusEl.textContent = `✕ ${err.message}`;
+    }
+    showToast(`Scaffold failed: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "✨ Build Skeleton";
+    }
+  }
+}
+
+async function copyArchitectPrompt() {
+  if (!state.activeProjectId) return;
+  const feature = ($("#bp-feature-input")?.value || "").trim() || "[DESCRIBE YOUR FEATURE OR MILESTONE HERE]";
+  try {
+    const res = await apiFetch(`/api/projects/${state.activeProjectId}/blueprint/prompt`, {
+      method: "POST",
+      body: JSON.stringify({ feature_description: feature }),
+    });
+    await navigator.clipboard.writeText(res.prompt || "");
+    showToast("Copied Architect Skeleton prompt to clipboard!");
+  } catch (err) {
+    showToast(`Copy failed: ${err.message}`);
+  }
+}
+
+async function escalateBlueprintTask() {
+  const job = state.blueprintLastJob;
+  if (!state.activeProjectId || !job || !job.task_id) return;
+  const btn = $("#btn-bp-escalate");
+  const modelOverride = ($("#bp-architect-model")?.value || "").trim();
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "👔 Escalating…";
+  }
+  showToast(`Escalating [${job.task_id}] to Architect Boss (Google AI Pro)…`);
+  try {
+    const res = await apiFetch(
+      `/api/projects/${state.activeProjectId}/blueprint/tasks/${encodeURIComponent(job.task_id)}/escalate`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          error_output: job.verify_output || "",
+          modified_files: job.touched_files || [],
+          model_override: modelOverride,
+        }),
+      }
+    );
+    const statusEl = $("#bp-architect-status");
+    if (statusEl) {
+      statusEl.classList.remove("hidden");
+      statusEl.textContent = res.ok
+        ? `✓ Escalation resolved (${res.model_used || "Google AI Pro"}):\n${res.output || ""}`
+        : `✕ ${res.message || "Escalation failed."}`;
+    }
+    if (res.ok) {
+      showToast(
+        res.verify_exit_code === 0
+          ? `Architect Boss resolved [${job.task_id}] & verification passed ✓`
+          : `Architect Boss responded for [${job.task_id}]`
+      );
+      await Promise.all([
+        refreshBlueprintView(),
+        refreshFileTree(),
+        refreshGitView(),
+        refreshReviewView(),
+      ]);
+    } else {
+      showToast(res.message || "Escalation failed");
+    }
+  } catch (err) {
+    showToast(`Escalation failed: ${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "👔 Escalate to Boss";
+    }
+  }
+}
+
 function renderCommonLibraryChips() {
   const renderList = (containerSel, arr) => {
     const el = $(containerSel);
@@ -3643,9 +4008,11 @@ function bindEvents() {
         b.setAttribute("aria-selected", String(active));
       });
       $("#inspector-files-view").classList.toggle("hidden", tab !== "files");
+      $("#inspector-tasks-view")?.classList.toggle("hidden", tab !== "tasks");
       $("#inspector-review-view").classList.toggle("hidden", tab !== "review");
       $("#inspector-git-view").classList.toggle("hidden", tab !== "git");
       $("#inspector-terminal-view").classList.toggle("hidden", tab !== "terminal");
+      if (tab === "tasks") refreshBlueprintView();
       if (tab === "review") refreshReviewView();
       if (tab === "git") refreshGitView();
       if (tab === "terminal") {
@@ -3657,6 +4024,7 @@ function bindEvents() {
 
   $("#btn-refresh-inspector").addEventListener("click", () => {
     refreshFileTree();
+    refreshBlueprintView();
     refreshReviewView();
     refreshGitView();
     showToast("Workspace refreshed");
@@ -3664,6 +4032,14 @@ function bindEvents() {
 
   $("#btn-setup-job-dismiss")?.addEventListener("click", () => {
     $("#setup-job-banner")?.classList.add("hidden");
+  });
+
+  // Blueprint / Tasks tab controls
+  $("#btn-bp-scaffold")?.addEventListener("click", runArchitectScaffold);
+  $("#btn-bp-copy-prompt")?.addEventListener("click", copyArchitectPrompt);
+  $("#btn-bp-escalate")?.addEventListener("click", escalateBlueprintTask);
+  $("#btn-bp-job-dismiss")?.addEventListener("click", () => {
+    $("#bp-job-banner")?.classList.add("hidden");
   });
 
   // Review tab controls

@@ -81,6 +81,14 @@ from .workspace_fs import (
     revert_workspace_file,
     write_workspace_file,
 )
+from .blueprint_runner import (
+    build_architect_prompt,
+    parse_todo_tasks,
+    run_architect_escalation,
+    run_architect_scaffold,
+    run_micro_task,
+    set_todo_task_status,
+)
 from .host_tools import (
     add_to_host_path,
     apply_extra_path_entries,
@@ -108,6 +116,7 @@ session_queues: dict[str, list[dict[str, Any]]] = {}
 session_steering_flags: set[str] = set()
 session_last_errors: dict[str, dict[str, Any]] = {}
 session_touched_files: dict[str, dict[str, dict[str, Any]]] = {}
+blueprint_jobs: dict[str, dict[str, Any]] = {}
 
 
 def _build_steered_prompt(
@@ -1179,6 +1188,245 @@ async def api_local_review(
         file_path=req.file_path or "",
         user_prompt=user_prompt,
         assistant_summary=assistant_summary,
+    )
+
+
+# ---------- Architect Boss Blueprint & Stateless Micro-Task Runner ----------
+
+
+class BlueprintScaffoldRequest(BaseModel):
+    feature_description: str
+    extra_notes: str = ""
+    model_override: str = ""
+
+
+class BlueprintToggleTaskRequest(BaseModel):
+    done: bool
+
+
+class BlueprintRunTaskRequest(BaseModel):
+    max_retries: int = 3
+    auto_revert_out_of_scope: bool = True
+    post_review: str = "none"  # "none" | "local" | "cloud"
+
+
+class BlueprintEscalateRequest(BaseModel):
+    error_output: str = ""
+    modified_files: list[str] = []
+    model_override: str = ""
+
+
+@app.get("/api/projects/{project_id}/blueprint")
+async def api_get_blueprint(
+    project_id: str,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    todo = await asyncio.to_thread(parse_todo_tasks, proj["path"])
+    root = Path(proj["path"]).expanduser().resolve()
+    cr_status = get_cloud_reviewer_status(settings.cloud_reviewer)
+
+    coder_role = get_agent_role(settings, "coder")
+    coder_prof = (
+        next((p for p in settings.profiles if p.id == coder_role.model_profile_id), None)
+        if coder_role and coder_role.model_profile_id
+        else None
+    ) or get_active_profile(settings)
+    rev_role = get_agent_role(settings, "reviewer")
+    rev_prof = (
+        next((p for p in settings.profiles if p.id == rev_role.model_profile_id), None)
+        if rev_role and rev_role.model_profile_id
+        else None
+    ) or get_active_profile(settings)
+
+    return {
+        "todo": todo,
+        "agents_md_exists": (root / "AGENTS.md").is_file(),
+        "agy_cli_found": cr_status.get("agy_cli_found", False),
+        "agy_cli_model": settings.cloud_reviewer.agy_cli_model or "",
+        "coder_model": coder_prof.model if coder_prof else "",
+        "local_reviewer_model": rev_prof.model if rev_prof else "",
+        "cloud_reviewer_backend": settings.cloud_reviewer.primary_backend,
+        "job": blueprint_jobs.get(project_id),
+    }
+
+
+@app.post("/api/projects/{project_id}/blueprint/prompt")
+async def api_blueprint_prompt(
+    project_id: str,
+    req: BlueprintScaffoldRequest,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {
+        "prompt": build_architect_prompt(req.feature_description, extra_notes=req.extra_notes),
+    }
+
+
+@app.post("/api/projects/{project_id}/blueprint/scaffold")
+async def api_blueprint_scaffold(
+    project_id: str,
+    req: BlueprintScaffoldRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    return await run_architect_scaffold(
+        workspace_path=proj["path"],
+        cfg=settings.cloud_reviewer,
+        feature_description=req.feature_description,
+        model_override=req.model_override,
+        extra_notes=req.extra_notes,
+    )
+
+
+@app.post("/api/projects/{project_id}/blueprint/tasks/{task_id}/toggle")
+async def api_blueprint_toggle_task(
+    project_id: str,
+    task_id: str,
+    req: BlueprintToggleTaskRequest,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    ok = await asyncio.to_thread(set_todo_task_status, proj["path"], task_id, req.done)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found in TODO.md")
+    return {"ok": True, "todo": await asyncio.to_thread(parse_todo_tasks, proj["path"])}
+
+
+@app.get("/api/projects/{project_id}/blueprint/job")
+async def api_blueprint_job_status(
+    project_id: str,
+    _settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    return {"job": blueprint_jobs.get(project_id)}
+
+
+@app.post("/api/projects/{project_id}/blueprint/tasks/{task_id}/run")
+async def api_blueprint_run_task(
+    project_id: str,
+    task_id: str,
+    req: BlueprintRunTaskRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    existing_job = blueprint_jobs.get(project_id)
+    if existing_job and existing_job.get("running"):
+        raise HTTPException(status_code=409, detail="A micro-task is already running for this project.")
+
+    todo = await asyncio.to_thread(parse_todo_tasks, proj["path"])
+    task = next(
+        (t for t in todo.get("tasks", []) if t["id"].lower() == task_id.strip().lower()),
+        None,
+    )
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found in TODO.md")
+
+    job_state: dict[str, Any] = {
+        "job_id": uuid.uuid4().hex[:10],
+        "project_id": project_id,
+        "task_id": task["id"],
+        "task_title": task["title"],
+        "running": True,
+        "phase": "starting",
+        "detail": f"Starting stateless micro-task [{task['id']}]…",
+        "attempt": 1,
+        "max_attempts": max(1, min(int(req.max_retries or 3), 5)),
+        "logs": [],
+        "scope_warnings": [],
+        "verified": False,
+        "needs_escalation": False,
+        "verify_exit_code": None,
+        "verify_output": "",
+        "touched_files": [],
+        "review_result": None,
+        "coder_summary": "",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+    }
+    blueprint_jobs[project_id] = job_state
+
+    async def _on_progress(update: dict[str, Any]) -> None:
+        job_state.update(update)
+
+    async def _run_bg() -> None:
+        try:
+            fresh_settings = load_settings()
+            latest_proj = await storage.get_project(project_id)
+            proj_mem = (latest_proj or proj).get("memory") or ""
+            res = await run_micro_task(
+                agent_manager=agent_manager,
+                workspace_path=proj["path"],
+                project_id=project_id,
+                project_memory=proj_mem,
+                settings=fresh_settings,
+                task=task,
+                on_progress=_on_progress,
+                max_retries=req.max_retries,
+                auto_revert_out_of_scope=req.auto_revert_out_of_scope,
+                post_review=req.post_review,
+            )
+            job_state.update(res)
+            job_state["phase"] = "done" if res.get("verified") else "failed"
+            job_state["detail"] = (
+                f"[{task['id']}] Verified & marked complete ✓"
+                if res.get("verified")
+                else f"[{task['id']}] Failed after {job_state['max_attempts']} attempts — ready to escalate to Architect Boss"
+            )
+        except Exception as exc:
+            job_state["phase"] = "error"
+            job_state["detail"] = f"Micro-task runner error: {exc}"
+            job_state["needs_escalation"] = True
+            job_state["verify_output"] = str(exc)
+        finally:
+            job_state["running"] = False
+            job_state["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+    asyncio.create_task(_run_bg())
+    return {"ok": True, "job": job_state}
+
+
+@app.post("/api/projects/{project_id}/blueprint/tasks/{task_id}/escalate")
+async def api_blueprint_escalate_task(
+    project_id: str,
+    task_id: str,
+    req: BlueprintEscalateRequest,
+    settings: AppSettings = Depends(verify_auth),
+) -> dict[str, Any]:
+    proj = await storage.get_project(project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    todo = await asyncio.to_thread(parse_todo_tasks, proj["path"])
+    task = next(
+        (t for t in todo.get("tasks", []) if t["id"].lower() == task_id.strip().lower()),
+        None,
+    )
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found in TODO.md")
+
+    last_job = blueprint_jobs.get(project_id) or {}
+    err_txt = req.error_output.strip() or str(last_job.get("verify_output") or "")
+    mod_files = req.modified_files or list(last_job.get("touched_files") or [])
+
+    return await run_architect_escalation(
+        workspace_path=proj["path"],
+        cfg=settings.cloud_reviewer,
+        task=task,
+        error_output=err_txt,
+        modified_files=mod_files,
+        model_override=req.model_override,
     )
 
 

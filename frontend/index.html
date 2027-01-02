@@ -209,6 +209,9 @@
       <div class="pane-header inspector-tabs">
         <div class="tab-group" role="tablist">
           <button class="tab-btn active" data-inspector-tab="files" role="tab" aria-selected="true">Files</button>
+          <button class="tab-btn" data-inspector-tab="tasks" role="tab" aria-selected="false">
+            Tasks <span id="tasks-tab-badge" class="tab-badge hidden">0</span>
+          </button>
           <button class="tab-btn" data-inspector-tab="review" role="tab" aria-selected="false">
             Review <span id="review-tab-badge" class="tab-badge hidden">0</span>
           </button>
@@ -245,6 +248,63 @@
           </div>
           <textarea id="file-editor" class="file-editor" spellcheck="false"></textarea>
         </div>
+      </div>
+
+      <!-- Tasks / Blueprint View (Architect Boss Skeleton -> Stateless Local Micro-Tasks) -->
+      <div id="inspector-tasks-view" class="inspector-body tasks-view hidden">
+        <div class="bp-architect-card">
+          <div class="bp-card-header">
+            <strong>👔 Architect Boss (Google AI Pro)</strong>
+            <span id="bp-stack-meta" class="muted small-text"></span>
+          </div>
+          <textarea
+            id="bp-feature-input"
+            class="input bp-feature-input"
+            rows="2"
+            placeholder="Describe the feature or milestone to scaffold (Boss writes locked contracts, typed stubs & TODO.md micro-tasks)…"
+          ></textarea>
+          <div class="bp-architect-actions">
+            <input
+              id="bp-architect-model"
+              class="input input-xs mono bp-model-input"
+              type="text"
+              placeholder="agy model (blank = default Pro)"
+              title="Optional agy CLI model override (leave blank for your default Google AI Pro model)"
+            />
+            <button id="btn-bp-copy-prompt" type="button" class="btn btn-ghost btn-xs" title="Copy the Architect Skeleton prompt to clipboard">📋 Copy</button>
+            <button id="btn-bp-scaffold" type="button" class="btn btn-primary btn-xs" title="Run Google AI Pro (agy CLI) to scaffold stub files & TODO.md">✨ Build Skeleton</button>
+          </div>
+          <div id="bp-architect-status" class="bp-architect-status hidden"></div>
+        </div>
+
+        <div id="bp-job-banner" class="bp-job-banner hidden">
+          <div class="bp-job-header">
+            <span id="bp-job-title">Running micro-task…</span>
+            <div class="bp-job-actions">
+              <button id="btn-bp-escalate" type="button" class="btn btn-primary btn-xs hidden" title="Send ONLY this failing task + error output to Google AI Pro (agy CLI)">👔 Escalate to Boss</button>
+              <button id="btn-bp-job-dismiss" type="button" class="icon-btn" title="Dismiss" aria-label="Dismiss">✕</button>
+            </div>
+          </div>
+          <div id="bp-job-warnings" class="bp-job-warnings hidden"></div>
+          <pre id="bp-job-logs" class="setup-job-logs mono"></pre>
+        </div>
+
+        <div class="bp-controls-bar">
+          <label class="checkbox-row bp-compact-check" title="Automatically revert edits to any file not listed under Files to Edit (Allowed)">
+            <input id="bp-auto-revert" type="checkbox" checked />
+            <span>Scope Guard</span>
+          </label>
+          <div class="bp-review-select-wrap">
+            <span class="muted small-text">After verify:</span>
+            <select id="bp-post-review" class="input input-xs">
+              <option value="none">Stop (0 review tok)</option>
+              <option value="local">🔍 Local Review</option>
+              <option value="cloud">☁️ Cloud Review</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="bp-task-list" class="bp-task-list"></div>
       </div>
 
       <!-- Review View (Agent & Workspace File Changes) -->

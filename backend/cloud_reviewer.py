@@ -43,8 +43,13 @@ _QUOTA_PATTERNS = (
 
 REVIEW_SYSTEM_PROMPT = (
     "You are a concise, high-signal senior code reviewer verifying edits made by a local LLM. "
-    "Focus ONLY on real bugs, logic errors, regressions, missing edge cases, security issues, "
-    "or broken imports/types. Ignore minor style nitpicks.\n\n"
+    "You are given the repository file tree, project rules (`AGENTS.md` if present), the full "
+    "contents of modified files, and the git diff.\n\n"
+    "Audit SPECIFICALLY for:\n"
+    "1. Cross-file mismatches (broken imports, wrong function signatures, mismatched types/dict keys across the repo).\n"
+    "2. Real bugs, logic errors, regressions, missing edge cases, or security issues.\n"
+    "3. Unauthorized edits to read-only contract/interface/schema files or deviations from `AGENTS.md`.\n"
+    "Ignore minor style nitpicks.\n\n"
     "Respond in Markdown using this exact compact structure:\n"
     "**Verdict:** `LGTM` | `MINOR ISSUES` | `NEEDS FIXES`\n\n"
     "**Findings:**\n"
@@ -66,6 +71,35 @@ _SKIP_REVIEW_PATHSPECS: tuple[str, ...] = (
     ":!*.min.js",
     ":!*.min.css",
     ":!*.map",
+)
+
+_NOISY_TREE_PREFIXES: tuple[str, ...] = (
+    "node_modules/",
+    ".venv/",
+    "venv/",
+    "__pycache__/",
+    ".git/",
+    "dist/",
+    "build/",
+    ".next/",
+    ".pytest_cache/",
+)
+
+_NOISY_FILE_SUFFIXES: tuple[str, ...] = (
+    ".lock",
+    ".min.js",
+    ".min.css",
+    ".map",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".pdf",
+    ".zip",
+    ".wasm",
+    ".pyc",
 )
 
 
@@ -131,14 +165,90 @@ def _run_git_capture(workspace_path: str, args: list[str], timeout: int = 10) ->
         return 1, ""
 
 
+def _is_noisy_relpath(rel: str) -> bool:
+    norm = rel.replace("\\", "/").lstrip("./")
+    low = norm.lower()
+    if low == "package-lock.json" or low.endswith("/package-lock.json"):
+        return True
+    if any(low.startswith(pref) or f"/{pref}" in low for pref in _NOISY_TREE_PREFIXES):
+        return True
+    return low.endswith(_NOISY_FILE_SUFFIXES)
+
+
+def _collect_repo_tree(root: Path, max_files: int = 140) -> str:
+    rc, tracked = _run_git_capture(str(root), ["ls-files"])
+    _, untracked = _run_git_capture(str(root), ["ls-files", "--others", "--exclude-standard"])
+    paths: list[str] = []
+    seen: set[str] = set()
+    if rc == 0:
+        for raw_out in (tracked, untracked):
+            for ln in raw_out.splitlines():
+                rel = ln.strip()
+                if not rel or rel in seen or _is_noisy_relpath(rel):
+                    continue
+                seen.add(rel)
+                paths.append(rel)
+    if not paths:
+        # Fallback for non-git folders
+        try:
+            for p in sorted(root.rglob("*")):
+                if not p.is_file():
+                    continue
+                rel = p.relative_to(root).as_posix()
+                if _is_noisy_relpath(rel):
+                    continue
+                paths.append(rel)
+                if len(paths) >= max_files:
+                    break
+        except Exception:
+            pass
+    if not paths:
+        return ""
+    if len(paths) > max_files:
+        return "\n".join(paths[:max_files]) + f"\n... (+{len(paths) - max_files} more files)"
+    return "\n".join(paths)
+
+
+def _collect_modified_paths(root: Path, file_path: str = "") -> list[str]:
+    if file_path.strip():
+        return [file_path.strip().replace("\\", "/")]
+    rc_head, _ = _run_git_capture(str(root), ["rev-parse", "--verify", "HEAD"])
+    names: list[str] = []
+    seen: set[str] = set()
+    if rc_head == 0:
+        _, out = _run_git_capture(str(root), ["diff", "HEAD", "--name-only"])
+        for ln in out.splitlines():
+            rel = ln.strip()
+            if rel and rel not in seen and not _is_noisy_relpath(rel):
+                seen.add(rel)
+                names.append(rel)
+    else:
+        for args in (["diff", "--cached", "--name-only"], ["diff", "--name-only"]):
+            _, out = _run_git_capture(str(root), args)
+            for ln in out.splitlines():
+                rel = ln.strip()
+                if rel and rel not in seen and not _is_noisy_relpath(rel):
+                    seen.add(rel)
+                    names.append(rel)
+    _, untracked = _run_git_capture(str(root), ["ls-files", "--others", "--exclude-standard"])
+    for ln in untracked.splitlines():
+        rel = ln.strip()
+        if rel and rel not in seen and not _is_noisy_relpath(rel):
+            seen.add(rel)
+            names.append(rel)
+    return names
+
+
 def build_review_packet(
     workspace_path: str,
     max_diff_chars: int = 12000,
     file_path: str = "",
     user_prompt: str = "",
     assistant_summary: str = "",
+    include_surroundings: bool = True,
+    max_context_chars: int = 24000,
 ) -> dict[str, Any]:
-    """Build a compact, token-efficient review packet from current Git diffs."""
+    """Build a context-aware review packet (repo tree + AGENTS.md + full modified files + git diff)."""
     root = Path(workspace_path).expanduser().resolve()
     cap = max(2000, min(int(max_diff_chars or 12000), 60000))
     diff_parts: list[str] = []
@@ -175,7 +285,7 @@ def build_review_packet(
         )
         untracked_files = [ln.strip() for ln in untracked_out.splitlines() if ln.strip()]
         for rel in untracked_files[:4]:
-            if rel.endswith((".lock", ".min.js", ".min.css", ".map")) or rel.endswith("package-lock.json"):
+            if _is_noisy_relpath(rel):
                 continue
             try:
                 p = root / rel
@@ -192,7 +302,7 @@ def build_review_packet(
     full_diff = "\n\n".join(diff_parts).strip()
     truncated = False
     if len(full_diff) > cap:
-        full_diff = full_diff[:cap] + f"\n\n... [diff truncated at {cap:,} chars to save cloud tokens]"
+        full_diff = full_diff[:cap] + f"\n\n... [diff truncated at {cap:,} chars to save tokens]"
         truncated = True
 
     sections: list[str] = []
@@ -200,6 +310,49 @@ def build_review_packet(
         sections.append(f"### User's Task\n{user_prompt.strip()[:1200]}")
     if assistant_summary.strip():
         sections.append(f"### Local LLM Summary\n{assistant_summary.strip()[:1400]}")
+
+    modified_paths = _collect_modified_paths(root, file_path=file_path)
+    if include_surroundings:
+        repo_tree = _collect_repo_tree(root)
+        if repo_tree:
+            sections.append(f"### Repository Tree\n```\n{repo_tree[:3500]}\n```")
+
+        agents_md = root / "AGENTS.md"
+        if agents_md.is_file():
+            try:
+                rules_txt = agents_md.read_text(encoding="utf-8", errors="replace").strip()
+                if rules_txt:
+                    sections.append(f"### Project Rules (`AGENTS.md`)\n{rules_txt[:3000]}")
+            except Exception:
+                pass
+
+        # Include full contents of modified files so reviewer catches cross-file/signature drift
+        ctx_budget = max(2000, int(max_context_chars or 24000))
+        used_ctx = 0
+        file_blocks: list[str] = []
+        for rel in modified_paths[:8]:
+            if used_ctx >= ctx_budget:
+                break
+            p = root / rel
+            if not p.is_file():
+                continue
+            try:
+                if p.stat().st_size > 80000:
+                    continue
+                raw = p.read_bytes()
+                if b"\x00" in raw:
+                    continue
+                txt = raw.decode("utf-8", errors="replace")
+                remaining = ctx_budget - used_ctx
+                if len(txt) > remaining:
+                    txt = txt[:remaining] + "\n... [file truncated to fit review budget]"
+                file_blocks.append(f"#### `{rel}`\n```\n{txt}\n```")
+                used_ctx += len(txt)
+            except Exception:
+                continue
+        if file_blocks:
+            sections.append("### Full Modified File Contents\n" + "\n\n".join(file_blocks))
+
     if full_diff:
         label = f"Diff for `{file_path.strip()}`" if file_path.strip() else "Workspace Git Diff"
         sections.append(f"### {label}\n```diff\n{full_diff}\n```")
@@ -209,6 +362,7 @@ def build_review_packet(
         "has_diff": bool(full_diff),
         "has_content": bool(packet_text),
         "diff_chars": len(full_diff),
+        "modified_files": modified_paths,
         "truncated": truncated,
         "est_input_tokens": max(1, (len(REVIEW_SYSTEM_PROMPT) + len(packet_text)) // 4),
         "packet_text": packet_text,
@@ -589,6 +743,8 @@ async def run_local_review(
         file_path,
         user_prompt,
         assistant_summary,
+        True,
+        8000,
     )
     if not packet["has_content"]:
         return {
