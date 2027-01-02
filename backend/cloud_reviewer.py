@@ -413,7 +413,22 @@ async def _run_agy_cli_review(
         f"{packet_text}\n"
     )
 
-    cmd = [resolved, "-p", "Review the code changes provided on stdin and respond concisely."]
+    is_batch_shim = resolved.lower().endswith((".cmd", ".bat"))
+    brief_path: Optional[Path] = None
+    if is_batch_shim or len(full_prompt) > 16000:
+        import uuid
+
+        brief_name = f".antigravity-studio-brief-{uuid.uuid4().hex[:8]}.md"
+        brief_path = Path(workspace_path).expanduser().resolve() / brief_name
+        brief_path.write_text(full_prompt, encoding="utf-8")
+        cli_prompt = (
+            f"Read {brief_name} in the workspace root and follow its read-only code review instructions exactly. "
+            "Do NOT edit any files or run shell commands."
+        )
+    else:
+        cli_prompt = full_prompt
+
+    cmd = [resolved, "-p", cli_prompt]
     if (cfg.agy_cli_model or "").strip():
         cmd.extend(["--model", cfg.agy_cli_model.strip()])
     if (cfg.agy_cli_extra_args or "").strip():
@@ -422,24 +437,31 @@ async def _run_agy_cli_review(
         except ValueError:
             pass
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        cwd=workspace_path,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(input=full_prompt.encode("utf-8")),
-            timeout=120.0,
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=workspace_path,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
-    except asyncio.TimeoutError:
         try:
-            proc.kill()
-        except Exception:
-            pass
-        raise ReviewerError("Antigravity CLI review timed out after 120s.")
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=120.0,
+            )
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise ReviewerError("Antigravity CLI review timed out after 120s.")
+    finally:
+        if brief_path is not None:
+            try:
+                brief_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     stdout_txt = _strip_ansi(stdout_b.decode("utf-8", errors="replace")).strip()
     stderr_txt = _strip_ansi(stderr_b.decode("utf-8", errors="replace")).strip()
