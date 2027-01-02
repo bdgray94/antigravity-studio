@@ -860,6 +860,28 @@ class AgentSessionManager:
     ) -> dict[str, Any]:
         """Run one agent turn, streaming thoughts, tool calls, and text tokens."""
         self.set_emitter(session_id, emit)
+
+        # Roles pinned to Antigravity CLI (__agy_cli__) run via Google AI Pro (e.g. Neon):
+        # Delegating Boss uses 1 frugal cloud call then hands off heavy lifting to local LLMs.
+        if (
+            role is not None
+            and role.model_profile_id == "__agy_cli__"
+            and not settings.demo_mode
+        ):
+            from .blueprint_runner import run_agy_cli_role_turn
+
+            return await run_agy_cli_role_turn(
+                agent_manager=self,
+                session_id=session_id,
+                workspace_path=workspace_path,
+                prompt=prompt,
+                settings=settings,
+                emit=emit,
+                project_id=project_id,
+                project_memory=project_memory,
+                role=role,
+            )
+
         profile = get_active_profile(settings)
         if role is not None and role.model_profile_id:
             pinned = next(

@@ -479,11 +479,14 @@ function renderComposerAgentBar() {
 
   pillsEl.innerHTML = "";
   for (const role of roles) {
+    const isAgyCli = role.model_profile_id === "__agy_cli__";
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `role-pill-btn${role.id === state.selectedRoleId ? " active" : ""}`;
-    btn.title = role.description || role.name;
-    btn.innerHTML = `<span>${escapeHtml(role.icon || "⚡")}</span><span>${escapeHtml(role.name)}</span>`;
+    btn.title = isAgyCli
+      ? `${role.name} · Google AI Pro (agy CLI — 1-shot plan & delegate to local LLM)`
+      : (role.description || role.name);
+    btn.innerHTML = `<span>${escapeHtml(role.icon || "⚡")}</span><span>${escapeHtml(role.name)}</span>${isAgyCli ? `<span title="Google AI Pro (agy CLI)">☁️</span>` : ""}`;
     btn.addEventListener("click", () => {
       state.selectedRoleId = role.id;
       localStorage.setItem("ag_selected_role", role.id);
@@ -3227,6 +3230,7 @@ function renderAgentRolesEditor() {
     card.className = "agent-role-editor-card";
     const profileOpts = [
       `<option value="">Use Active Profile</option>`,
+      `<option value="__agy_cli__" ${role.model_profile_id === "__agy_cli__" ? "selected" : ""}>☁️ Antigravity CLI (Google AI Pro / Neon)</option>`,
       ...profiles.map(
         (p) =>
           `<option value="${escapeHtml(p.id)}" ${role.model_profile_id === p.id ? "selected" : ""}>${escapeHtml(p.name)}</option>`

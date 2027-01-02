@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import re
 import shlex
 import shutil
@@ -28,13 +29,14 @@ from typing import Any, Awaitable, Callable, Optional
 
 from .agent_service import AgentSessionManager
 from .cloud_reviewer import (
+    _collect_repo_tree,
     _looks_like_quota_error,
     _strip_ansi,
     _today_str,
     run_cloud_review,
     run_local_review,
 )
-from .config import AppSettings, CloudReviewerConfig, get_agent_role, save_settings
+from .config import AgentRoleConfig, AppSettings, CloudReviewerConfig, get_agent_role, save_settings
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -787,3 +789,424 @@ async def run_micro_task(
         "logs": logs[-40:],
         "todo": parse_todo_tasks(workspace_path),
     }
+
+
+_DELEGATION_BLOCK_RE = re.compile(
+    r"```(?:studio-delegation|json)\s*(\{[\s\S]*?\})\s*```",
+    re.IGNORECASE,
+)
+
+
+def _parse_delegation_block(markdown_text: str) -> tuple[str, Optional[dict[str, Any]]]:
+    """Extract a ```studio-delegation``` JSON plan from Cloud Boss output if present."""
+    if not markdown_text:
+        return "", None
+    matches = list(_DELEGATION_BLOCK_RE.finditer(markdown_text))
+    for match in reversed(matches):
+        raw_json = match.group(1).strip()
+        try:
+            parsed = json.loads(raw_json)
+        except Exception:
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("tasks"), list) and parsed["tasks"]:
+            cleaned_md = (
+                markdown_text[: match.start()].rstrip()
+                + "\n"
+                + markdown_text[match.end() :].lstrip()
+            ).strip()
+            return cleaned_md, parsed
+    return markdown_text.strip(), None
+
+
+def _build_cloud_boss_prompt(
+    workspace_path: str,
+    user_prompt: str,
+    project_memory: str = "",
+    role: Optional[AgentRoleConfig] = None,
+) -> str:
+    """Build a compact, token-frugal 1-shot prompt for Google AI Pro (`agy` CLI) Boss."""
+    root = Path(workspace_path).expanduser().resolve()
+    parts: list[str] = []
+
+    if role and role.can_delegate:
+        parts.append(
+            "You are the Lead Architect Boss running on Google AI Pro (`agy`). "
+            "Your #1 priority is **extreme token frugality**: spend ONE compact turn guiding the "
+            "user's local LLM (9B-12B via Ollama), which will do all the heavy coding work for free.\n\n"
+            "Rules:\n"
+            "1. If the user is only asking a question or seeking advice/explanation, answer concisely in plain Markdown and do NOT output a delegation block.\n"
+            "2. If the user wants code created, refactored, or fixed:\n"
+            "   - Inspect only the minimum files needed (do NOT dump whole files).\n"
+            "   - Optionally create/lock tiny shared contract/interface/stub files ONLY if establishing new cross-file boundaries (leave function bodies as `NotImplementedError` / `TODO` — do NOT write full implementations yourself).\n"
+            "   - End your reply with ONE fenced ```studio-delegation``` JSON block containing 1 to 4 atomic, sequential subtasks for the local specialists (`coder`, `tester`, `planner`). Each subtask must touch at most 1-2 files and include a deterministic zero-token `verify_command`:\n"
+            "```studio-delegation\n"
+            "{\n"
+            '  "summary": "1-2 sentence overview of the plan",\n'
+            '  "tasks": [\n'
+            "    {\n"
+            '      "role_id": "coder",\n'
+            '      "title": "Short title",\n'
+            '      "allowed_files": ["path/to/file.py"],\n'
+            '      "readonly_files": ["path/to/types.py"],\n'
+            '      "task": "Exact concrete instructions for the local Coder (inputs, outputs, edge cases, constraints)",\n'
+            '      "verify_command": "python3 -m py_compile path/to/file.py"\n'
+            "    }\n"
+            "  ]\n"
+            "}\n"
+            "```\n"
+            "3. Keep your prose outside the JSON block under 8 lines to conserve Google AI Pro quota."
+        )
+    else:
+        ro_note = (
+            "\nIMPORTANT: This is a READ-ONLY role. Do NOT create, edit, or delete files."
+            if (role and role.read_only)
+            else ""
+        )
+        base_sys = (role.system_prompt.strip() if (role and role.system_prompt) else "")
+        parts.append(
+            f"You are acting as {role.icon if role else '☁️'} {role.name if role else 'Cloud Assistant'} "
+            f"via Google AI Pro (`agy`). Be concise and token-efficient.{ro_note}"
+            + (f"\n\n{base_sys}" if base_sys else "")
+        )
+
+    repo_tree = _collect_repo_tree(root, max_files=120)
+    if repo_tree:
+        parts.append(f"### Repository Tree\n```\n{repo_tree[:3000]}\n```")
+
+    agents_md = root / "AGENTS.md"
+    if agents_md.is_file():
+        try:
+            rules_txt = agents_md.read_text(encoding="utf-8", errors="replace").strip()
+            if rules_txt:
+                parts.append(f"### Project Rules (`AGENTS.md`)\n{rules_txt[:2500]}")
+        except Exception:
+            pass
+
+    if (project_memory or "").strip():
+        parts.append(f"### Project Memory\n{project_memory.strip()[:2000]}")
+
+    parts.append(f"### User Request\n{user_prompt.strip()}")
+    return "\n\n".join(parts)
+
+
+async def run_agy_cli_role_turn(
+    agent_manager: AgentSessionManager,
+    session_id: str,
+    workspace_path: str,
+    prompt: str,
+    settings: AppSettings,
+    emit: Callable[[dict[str, Any]], Awaitable[None]],
+    project_id: str = "",
+    project_memory: str = "",
+    role: Optional[AgentRoleConfig] = None,
+) -> dict[str, Any]:
+    """Execute a chat role pinned to `__agy_cli__` (Google AI Pro / Neon).
+
+    When `role.can_delegate` is True (Boss), runs ONE frugal `agy` call to plan/scaffold,
+    then executes every delegated subtask locally on Ollama with fresh stateless context,
+    Scope Guardrail, and Zero-Token Verification Gate (0 extra cloud tokens).
+    """
+    role_icon = role.icon if role else "👔"
+    role_name = role.name if role else "Boss"
+    is_delegating_boss = bool(role and role.can_delegate)
+
+    await emit(
+        {
+            "type": "heartbeat",
+            "phase": "connecting",
+            "detail": f"{role_icon} {role_name} · Google AI Pro (agy CLI)",
+            "elapsed_sec": 0,
+            "idle_sec": 0,
+            "state": "active",
+            "chunks": 0,
+        }
+    )
+
+    boss_step: dict[str, Any] = {
+        "step_index": 0,
+        "total_steps": 1,
+        "role_id": role.id if role else "boss",
+        "role_name": f"{role_name} (agy Pro)",
+        "role_icon": role_icon,
+        "status": "running",
+        "content": "",
+        "source": "cloud:agy_cli",
+    }
+    if is_delegating_boss:
+        await emit({"type": "orchestration_step", "step": dict(boss_step)})
+
+    stdin_prompt = _build_cloud_boss_prompt(
+        workspace_path=workspace_path,
+        user_prompt=prompt,
+        project_memory=project_memory,
+        role=role,
+    )
+    short_cmd_prompt = (
+        "Follow the Lead Architect Boss instructions on stdin. Conserve tokens and delegate heavy coding to the local LLM via the studio-delegation JSON block."
+        if is_delegating_boss
+        else "Follow the instructions provided on stdin concisely."
+    )
+
+    agy_res = await _run_agy_headless(
+        workspace_path=workspace_path,
+        cfg=settings.cloud_reviewer,
+        short_prompt=short_cmd_prompt,
+        stdin_payload=stdin_prompt,
+        timeout_sec=240.0,
+    )
+
+    if not agy_res.get("ok"):
+        err_msg = agy_res.get("message") or "Antigravity CLI (`agy`) failed."
+        if is_delegating_boss:
+            boss_step["status"] = "error"
+            boss_step["content"] = err_msg
+            await emit({"type": "orchestration_step", "step": dict(boss_step)})
+        raise RuntimeError(err_msg)
+
+    raw_boss_output = (agy_res.get("output") or "").strip()
+    model_used = agy_res.get("model_used") or "Google AI Pro (agy)"
+
+    if not is_delegating_boss:
+        await emit({"type": "text_delta", "delta": raw_boss_output})
+        return {
+            "content": raw_boss_output,
+            "thoughts": "",
+            "tool_calls": [],
+            "usage": {"source": "cloud:agy_cli", "model_used": model_used},
+        }
+
+    boss_prose, plan = _parse_delegation_block(raw_boss_output)
+    delegated_tasks: list[dict[str, Any]] = []
+    if plan and isinstance(plan.get("tasks"), list):
+        delegated_tasks = [t for t in plan["tasks"] if isinstance(t, dict) and (t.get("task") or "").strip()][:5]
+
+    total_steps = 1 + len(delegated_tasks)
+    boss_step["total_steps"] = total_steps
+    boss_step["status"] = "done"
+    boss_step["source"] = f"cloud:{model_used}"
+    boss_summary_text = (
+        (plan.get("summary") or "").strip() if plan else ""
+    ) or boss_prose or raw_boss_output
+    boss_step["content"] = (
+        f"{boss_prose}\n\n**Delegated {len(delegated_tasks)} local micro-task(s)** (1 cloud turn used)."
+        if delegated_tasks
+        else boss_summary_text
+    )
+    await emit({"type": "orchestration_step", "step": dict(boss_step)})
+
+    # If Neon answered directly (Q&A / advice with no local tasks needed), finish in 1 turn!
+    if not delegated_tasks:
+        await emit({"type": "text_delta", "delta": boss_summary_text})
+        return {
+            "content": boss_summary_text,
+            "thoughts": "",
+            "tool_calls": [],
+            "usage": {
+                "source": "cloud:agy_cli",
+                "model_used": model_used,
+                "orchestration_steps": [boss_step],
+            },
+        }
+
+    # Execute each delegated subtask locally on Ollama in a fresh, stateless sub-session
+    completed_steps: list[dict[str, Any]] = [boss_step]
+    all_tool_calls: list[dict[str, Any]] = []
+    total_in = 0
+    total_out = 0
+    worker_report_lines: list[str] = []
+
+    for idx, sub in enumerate(delegated_tasks, start=1):
+        target_role_id = str(sub.get("role_id") or "coder").strip().lower()
+        if target_role_id == "boss":
+            target_role_id = "coder"
+        target_role = get_agent_role(settings, target_role_id) or get_agent_role(settings, "coder")
+        # Never recurse back into __agy_cli__ for delegated local workers!
+        if target_role is not None and target_role.model_profile_id == "__agy_cli__":
+            target_role = target_role.model_copy(update={"model_profile_id": ""})
+
+        sub_title = str(sub.get("title") or f"Subtask {idx}").strip()
+        allowed_files = [
+            str(f).replace("\\", "/").lstrip("./")
+            for f in (sub.get("allowed_files") or [])
+            if str(f).strip()
+        ]
+        readonly_files = [
+            str(f).replace("\\", "/").lstrip("./")
+            for f in (sub.get("readonly_files") or [])
+            if str(f).strip()
+        ]
+        verify_cmd = str(sub.get("verify_command") or "").strip()
+        task_desc = str(sub.get("task") or "").strip()
+
+        step_rec: dict[str, Any] = {
+            "step_index": idx,
+            "total_steps": total_steps,
+            "role_id": target_role.id if target_role else "coder",
+            "role_name": f"{target_role.name if target_role else 'Coder'}: {sub_title[:36]}",
+            "role_icon": target_role.icon if target_role else "⚡",
+            "status": "running",
+            "content": "",
+            "source": "local",
+        }
+        await emit({"type": "orchestration_step", "step": dict(step_rec)})
+
+        synthetic_task = {
+            "id": f"B{idx}",
+            "title": sub_title,
+            "allowed_files": allowed_files,
+            "readonly_files": readonly_files,
+            "goal": task_desc,
+            "constraints": "",
+            "verify_command": verify_cmd,
+            "raw_block": (
+                f"### [B{idx}]: {sub_title}\n"
+                f"- **Files to Edit (Allowed):** {', '.join(f'`{f}`' for f in allowed_files) or 'as requested'}\n"
+                f"- **Files to Read Only (Context):** {', '.join(f'`{f}`' for f in readonly_files) or 'none'}\n"
+                f"- **Goal:** {task_desc}\n"
+                + (f"- **Verification Command:** `{verify_cmd}`\n" if verify_cmd else "")
+            ),
+        }
+
+        ephemeral_sid = str(uuid.uuid4())
+        before_status = _git_status_map(workspace_path)
+        before_hashes = {p: _git_file_diff_hash(workspace_path, p) for p in before_status}
+        allowed_set = set(allowed_files)
+        max_local_attempts = 2
+        worker_prompt = _build_strict_micro_task_prompt(workspace_path, synthetic_task)
+        step_verified = True
+        step_verify_out = ""
+        step_scope_warns: list[str] = []
+        last_worker_text = ""
+
+        async def _worker_emit(
+            ev: dict[str, Any],
+            cur_step: dict[str, Any] = step_rec,
+            cur_idx: int = idx,
+        ) -> None:
+            etype = ev.get("type")
+            if etype in ("approval_request", "approval_resolved", "compaction"):
+                await emit(ev)
+            elif etype == "tool_call" and ev.get("tool_call"):
+                tc = dict(ev["tool_call"])
+                tc["role_name"] = cur_step["role_name"]
+                all_tool_calls.append(tc)
+                await emit({"type": "tool_call", "tool_call": tc})
+            elif etype == "heartbeat":
+                hb = dict(ev)
+                hb["detail"] = f"{cur_step['role_icon']} {cur_step['role_name']} ({cur_idx + 1}/{total_steps})"
+                await emit(hb)
+            elif etype == "text_delta":
+                cur_step["content"] += ev.get("delta") or ""
+                await emit(
+                    {
+                        "type": "orchestration_step_delta",
+                        "step_index": cur_idx,
+                        "delta": ev.get("delta") or "",
+                    }
+                )
+
+        try:
+            for attempt in range(1, max_local_attempts + 1):
+                res = await agent_manager.run_turn(
+                    session_id=ephemeral_sid,
+                    workspace_path=workspace_path,
+                    prompt=worker_prompt,
+                    attachments=[],
+                    settings=settings,
+                    emit=_worker_emit,
+                    project_id=project_id,
+                    project_memory=project_memory,
+                    cross_project_context="",
+                    role=target_role,
+                )
+                last_worker_text = (res.get("content") or step_rec["content"] or "").strip()
+                u = res.get("usage") or {}
+                total_in += int(u.get("input_tokens", 0))
+                total_out += int(u.get("output_tokens", 0))
+
+                # Scope Guardrail on allowed_files
+                if allowed_set:
+                    after_status = _git_status_map(workspace_path)
+                    unauthorized: list[str] = []
+                    for p in after_status:
+                        if p not in before_status or _git_file_diff_hash(workspace_path, p) != before_hashes.get(p):
+                            norm_p = p.replace("\\", "/").lstrip("./")
+                            if norm_p.lower() != "todo.md" and norm_p not in allowed_set:
+                                unauthorized.append(norm_p)
+                    if unauthorized:
+                        reverted = [
+                            u_p for u_p in unauthorized
+                            if after_status.get(u_p, "") != "??" and _revert_tracked_file(workspace_path, u_p)
+                        ]
+                        if reverted:
+                            step_scope_warns.append(f"Auto-reverted out-of-scope edit(s): {', '.join(reverted)}")
+
+                # Zero-token Verification Gate
+                effective_cmd = verify_cmd or _infer_fallback_verify_command(workspace_path, allowed_files)
+                if effective_cmd:
+                    v_rc, v_out = await run_verification_command(workspace_path, effective_cmd)
+                    step_verify_out = v_out
+                    if v_rc == 0:
+                        step_verified = True
+                        break
+                    step_verified = False
+                    if attempt < max_local_attempts:
+                        worker_prompt = (
+                            f"Verification command (`{effective_cmd}`) failed with exit code {v_rc}. "
+                            "Fix ONLY these errors without changing signatures or read-only files:\n\n"
+                            f"```\n{v_out}\n```"
+                        )
+                else:
+                    step_verified = True
+                    break
+        except asyncio.CancelledError:
+            await agent_manager.cancel_turn(ephemeral_sid)
+            raise
+        except Exception as exc:
+            step_verified = False
+            step_verify_out = str(exc)
+            last_worker_text = f"Local worker error: {exc}"
+        finally:
+            await agent_manager.close_session(ephemeral_sid)
+
+        step_rec["status"] = "done" if step_verified else "error"
+        notes: list[str] = []
+        if step_scope_warns:
+            notes.append("> ⚠️ " + "; ".join(step_scope_warns))
+        if not step_verified and step_verify_out:
+            notes.append(f"**Verification failed:**\n```\n{step_verify_out[-1200:]}\n```")
+        elif step_verified and (verify_cmd or allowed_files):
+            notes.append("_Zero-token verification passed ✓_")
+        step_rec["content"] = "\n\n".join(p for p in (last_worker_text, *notes) if p).strip()
+        completed_steps.append(step_rec)
+        await emit({"type": "orchestration_step", "step": dict(step_rec)})
+
+        badge = "✅" if step_verified else "⚠️"
+        worker_report_lines.append(
+            f"- {badge} **{sub_title}** ({target_role.icon if target_role else '⚡'} {target_role.name if target_role else 'Coder'})"
+            + (f" — `{', '.join(allowed_files)}`" if allowed_files else "")
+        )
+
+    final_parts = [
+        f"### 👔 Architect Boss Plan (`{model_used}` · 1 cloud call)",
+        boss_summary_text,
+        "### ⚡ Local Specialist Execution (0 cloud tokens)",
+        "\n".join(worker_report_lines),
+        "_Tip: Click **☁️ Cloud Review** in the Review tab (or use **👔 Team: Boss → Review** with **Cloud Rev**) to verify the final Diff + Surroundings with your free Gemini API._",
+    ]
+    final_content = "\n\n".join(p for p in final_parts if p.strip())
+    await emit({"type": "text_delta", "delta": final_content})
+
+    return {
+        "content": final_content,
+        "thoughts": "",
+        "tool_calls": all_tool_calls,
+        "usage": {
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "total_tokens": total_in + total_out,
+            "source": f"cloud:{model_used}",
+            "orchestration_steps": completed_steps,
+        },
+    }
+
