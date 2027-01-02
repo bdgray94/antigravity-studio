@@ -32,7 +32,7 @@ def main() -> None:
     )
     parser.add_argument("--host", default=os.environ.get("ANTIGRAVITY_STUDIO_HOST", "0.0.0.0"))
     parser.add_argument(
-        "--port", type=int, default=int(os.environ.get("ANTIGRAVITY_STUDIO_PORT", "8765"))
+        "--port", type=int, default=int(os.environ.get("ANTIGRAVITY_STUDIO_PORT", "8762"))
     )
     parser.add_argument("--demo", action="store_true", help="Start in preview/demo mode")
     parser.add_argument("--reload", action="store_true", help="Enable auto-reload for development")
